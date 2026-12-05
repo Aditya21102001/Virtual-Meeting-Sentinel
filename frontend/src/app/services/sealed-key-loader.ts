@@ -46,22 +46,136 @@ export function createMediaLoader(): typeof Hls.DefaultConfig.loader {
   const DefaultLoader = Hls.DefaultConfig.loader;
 
   return class PostMediaLoader extends DefaultLoader {
+    private controller: AbortController | null = null;
+    private aborted = false;
+    private usingPost = false;
+    private activeContext: any = null;
+    private activeCallbacks: any = null;
+    private responseRef: Response | null = null;
+
     override load(context: any, config: any, callbacks: any): void {
       const parsed = parseMediaUrl(String(context?.url ?? ''));
       if (!parsed || typeof fetch !== 'function') {
+        this.usingPost = false;
         super.load(context, config, callbacks);
         return;
       }
-      void this.postLoad(parsed, context, config, callbacks);
+
+      this.aborted = false;
+      this.usingPost = true;
+      this.controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      this.context = context;
+      this.activeContext = context;
+      this.activeCallbacks = callbacks;
+      this.responseRef = null;
+
+      // hls.js reads frag.stats directly from context.stats / loader.stats. Ensure the full
+      // progressive timing structure exists before async work begins.
+      const stats = ensureStats(context.stats ?? this.stats);
+      stats.aborted = false;
+      stats.loaded = 0;
+      stats.total = 0;
+      stats.loading.start = performance.now();
+      stats.loading.first = 0;
+      stats.loading.end = 0;
+      context.stats = stats;
+      this.stats = stats;
+
+      void this.postLoad(parsed, context, config, callbacks, stats, this.controller);
     }
 
-    private async postLoad(parsed: MediaTarget, context: any, config: any,
-                           callbacks: any): Promise<void> {
-      const started = performance.now();
+    override abort(): void {
+      if (!this.usingPost) {
+        super.abort();
+        return;
+      }
+      if (this.aborted) {
+        return;
+      }
+      this.aborted = true;
+      const stats = ensureStats(this.activeContext?.stats ?? this.stats);
+      stats.aborted = true;
+      this.controller?.abort();
+      const callbacks = this.activeCallbacks;
+      const context = this.activeContext;
+      const response = this.responseRef;
+      this.clearHandles();
+      callbacks?.onAbort?.(stats, context, response);
+    }
+
+    override destroy(): void {
+      if (!this.usingPost) {
+        super.destroy();
+        return;
+      }
+      this.aborted = true;
+      if (this.stats) {
+        this.stats.aborted = true;
+      }
+      this.controller?.abort();
+      this.clearHandles();
+      this.context = null;
+      this.controller = null;
+    }
+
+    private clearHandles(): void {
+      this.activeCallbacks = null;
+      this.activeContext = null;
+      this.responseRef = null;
+    }
+
+    private isCancelled(controller: AbortController | null): boolean {
+      return this.aborted || Boolean(controller?.signal.aborted);
+    }
+
+    private async postLoad(
+      parsed: MediaTarget,
+      context: any,
+      config: any,
+      callbacks: any,
+      stats: any,
+      controller: AbortController | null,
+    ): Promise<void> {
+      const signal = controller?.signal;
       try {
-        const body = parsed.kind === 'key'
-          ? await fetchContentKey(parsed)
-          : await fetchMedia(parsed);
+        let body: ArrayBuffer;
+        let statusCode = 200;
+
+        if (parsed.kind === 'key') {
+          body = await fetchContentKey(parsed, signal);
+          if (this.isCancelled(controller)) return;
+          stats.loading.first = Math.max(performance.now(), stats.loading.start);
+        } else {
+          const response = await postForResponse(
+            `${environment.apiBase}/api/videos/media/${label(parsed)}`,
+            {
+              id: parsed.id,
+              kind: parsed.kind,
+              rendition: parsed.rendition,
+              filename: parsed.filename,
+              ticket: parsed.ticket,
+            },
+            signal,
+          );
+          if (this.isCancelled(controller)) return;
+
+          this.responseRef = response;
+          statusCode = response.status;
+          // Record real TTFB as soon as response headers arrive so hls.js does not confuse a
+          // large segment transfer time with connection latency or think zero bytes arrived.
+          stats.loading.first = Math.max(performance.now(), stats.loading.start);
+          const contentLength = Number(response.headers?.get?.('content-length'));
+          if (Number.isFinite(contentLength) && contentLength > 0) {
+            stats.total = contentLength;
+          }
+
+          body = await readBodyWithProgress(
+            response,
+            stats,
+            () => this.isCancelled(controller),
+          );
+          if (this.isCancelled(controller)) return;
+        }
 
         // hls.js asks for text for playlists and an ArrayBuffer for everything else. Honouring
         // responseType matters: handing a manifest back as bytes makes the parser fail with an
@@ -70,25 +184,26 @@ export function createMediaLoader(): typeof Hls.DefaultConfig.loader {
           ? new TextDecoder().decode(body)
           : body;
 
-        // hls.js does not treat stats as a plain bag: after onSuccess it writes into
-        // stats.parsing.start and stats.buffering.start directly. Handing it a bare {} threw
-        // "Cannot set properties of undefined (setting 'start')" on every request, so the POST
-        // transport failed instantly and silently fell back to GET. Reuse the object hls.js
-        // supplied when there is one; otherwise build the full shape it expects.
-        const now = performance.now();
-        const stats = context.stats ?? {
-          aborted: false, loaded: 0, retry: 0, total: 0, chunkCount: 0, bwEstimate: 0,
-          loading: { start: 0, first: 0, end: 0 },
-          parsing: { start: 0, end: 0 },
-          buffering: { start: 0, first: 0, end: 0 },
-        };
-        stats.loading.start = started;
-        stats.loading.first = now;
-        stats.loading.end = now;
+        const end = Math.max(performance.now(), stats.loading.first);
+        stats.loading.end = end;
         stats.loaded = stats.total = body.byteLength;
+        const transferMs = end - stats.loading.first;
+        if (transferMs > 0 && stats.total > 0) {
+          stats.bwEstimate = (stats.total * 8000) / transferMs;
+        }
 
-        callbacks.onSuccess({ url: context.url, data }, stats, context, null);
+        const responseObj = { url: context.url, data, code: statusCode };
+        const networkDetails = this.responseRef;
+        this.clearHandles();
+        callbacks.onProgress?.(stats, context, data, networkDetails);
+        callbacks.onSuccess(responseObj, stats, context, networkDetails);
       } catch (error) {
+        // Never fall back to GET if hls.js aborted this request (ABR switch, seek, teardown).
+        if (this.isCancelled(controller)) {
+          return;
+        }
+        this.clearHandles();
+
         // FALL BACK TO THE GET ROUTES, and this is a deployment safety net rather than a nicety.
         //
         // The frontend and the backend deploy independently. Ship this loader before the server
@@ -102,10 +217,71 @@ export function createMediaLoader(): typeof Hls.DefaultConfig.loader {
           warnedAboutFallback = true;
           console.info('[media] POST transport unavailable, using the GET routes:', String(error));
         }
+        this.usingPost = false;
         super.load(context, config, callbacks);
       }
     }
   };
+}
+
+function ensureStats(raw: any): any {
+  const stats = raw ?? {};
+  stats.aborted = stats.aborted ?? false;
+  stats.loaded = stats.loaded ?? 0;
+  stats.retry = stats.retry ?? 0;
+  stats.total = stats.total ?? 0;
+  stats.chunkCount = stats.chunkCount ?? 0;
+  stats.bwEstimate = stats.bwEstimate ?? 0;
+  stats.loading = stats.loading ?? { start: 0, first: 0, end: 0 };
+  stats.parsing = stats.parsing ?? { start: 0, end: 0 };
+  stats.buffering = stats.buffering ?? { start: 0, first: 0, end: 0 };
+  return stats;
+}
+
+async function readBodyWithProgress(
+  response: Response,
+  stats: any,
+  isCancelled: () => boolean,
+): Promise<ArrayBuffer> {
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const buffer = await response.arrayBuffer();
+    stats.loaded = buffer.byteLength;
+    return buffer;
+  }
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      if (isCancelled()) {
+        void reader.cancel().catch(() => undefined);
+        return new ArrayBuffer(0);
+      }
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        totalBytes += value.byteLength;
+        stats.loaded = totalBytes;
+      }
+    }
+  } catch (err) {
+    if (isCancelled()) {
+      return new ArrayBuffer(0);
+    }
+    throw err;
+  }
+
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out.buffer;
 }
 
 // ---------------------------------------------------------------- the exchange ----
@@ -114,28 +290,32 @@ export function createMediaLoader(): typeof Hls.DefaultConfig.loader {
 let clientKeys: Promise<CryptoKeyPair> | null = null;
 let serverPublicKey: Promise<CryptoKey> | null = null;
 
-async function fetchContentKey(target: MediaTarget): Promise<ArrayBuffer> {
+async function fetchContentKey(target: MediaTarget, signal?: AbortSignal): Promise<ArrayBuffer> {
   const pair = await ensureClientKeys();
   const theirs = await ensureServerKey();
 
   const publicKey = base64(await crypto.subtle.exportKey('spki', pair.publicKey));
 
-  const sealed = await postFor(`${environment.apiBase}/api/videos/content-key`, {
-    id: target.id,
-    rendition: target.rendition,
-    ticket: target.ticket,
-    publicKey,
-  });
+  const sealed = await postFor(
+    `${environment.apiBase}/api/videos/content-key`,
+    {
+      id: target.id,
+      rendition: target.rendition,
+      ticket: target.ticket,
+      publicKey,
+    },
+    signal,
+  );
 
   // Both sides reach the same 32 bytes without either transmitting them.
   const shared = await crypto.subtle.deriveBits(
     { name: 'ECDH', public: theirs }, pair.privateKey, 256);
 
   // Must match the server byte for byte: SHA-256 over (shared || label).
-  const label = new TextEncoder().encode('agm-video-content-key');
-  const material = new Uint8Array(shared.byteLength + label.length);
+  const labelBytes = new TextEncoder().encode('agm-video-content-key');
+  const material = new Uint8Array(shared.byteLength + labelBytes.length);
   material.set(new Uint8Array(shared), 0);
-  material.set(label, shared.byteLength);
+  material.set(labelBytes, shared.byteLength);
   const aesKey = await crypto.subtle.importKey(
     'raw', await crypto.subtle.digest('SHA-256', material), 'AES-GCM', false, ['decrypt']);
 
@@ -174,33 +354,25 @@ function ensureServerKey(): Promise<CryptoKey> {
   return serverPublicKey;
 }
 
-async function fetchMedia(target: MediaTarget): Promise<ArrayBuffer> {
-  // The label is cosmetic and the server ignores it — it exists so the browser's network panel,
-  // which names a row after the last path segment, shows media_segment_00028 rather than a column
-  // of identical "media" entries. That readability came free with GET URLs and was the one real
-  // cost of moving to POST.
-  return postFor(`${environment.apiBase}/api/videos/media/${label(target)}`, {
-    id: target.id,
-    kind: target.kind,
-    rendition: target.rendition,
-    filename: target.filename,
-    ticket: target.ticket,
-  });
-}
-
-async function postFor(url: string, body: unknown): Promise<ArrayBuffer> {
+async function postForResponse(url: string, body: unknown, signal?: AbortSignal): Promise<Response> {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  return response;
+}
+
+async function postFor(url: string, body: unknown, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const response = await postForResponse(url, body, signal);
   return response.arrayBuffer();
 }
 
 // ------------------------------------------------------------------ url parsing ----
 
-interface MediaTarget {
+export interface MediaTarget {
   kind: 'master' | 'playlist' | 'segment' | 'key';
   id: string;
   rendition: string;
@@ -214,10 +386,10 @@ interface MediaTarget {
  * <p>Returns null for anything unrecognised, which sends the request down the default path — the
  * loader is then exactly the stock one.
  */
-function parseMediaUrl(raw: string): MediaTarget | null {
+export function parseMediaUrl(raw: string): MediaTarget | null {
   let url: URL;
   try {
-    url = new URL(raw, location.origin);
+    url = new URL(raw, typeof location !== 'undefined' ? location.origin : 'http://localhost');
   } catch {
     return null;
   }
@@ -243,10 +415,14 @@ function parseMediaUrl(raw: string): MediaTarget | null {
   return null;
 }
 
-/** A human-readable name for the network panel: media_segment_00028, media_playlist_480p. */
-function label(target: MediaTarget): string {
+/**
+ * A human-readable name for the network panel: segment_720p_00028, playlist_480p.
+ * Including the rendition distinguishes ABR switches from duplicate fetches.
+ */
+export function label(target: MediaTarget): string {
   if (target.kind === 'segment') {
-    return 'segment_' + (target.filename.match(/seg_(\d+)/)?.[1] ?? '0');
+    const seq = target.filename.match(/seg_(\d+)/)?.[1] ?? '0';
+    return target.rendition ? `segment_${target.rendition}_${seq}` : `segment_${seq}`;
   }
   if (target.kind === 'playlist') return 'playlist_' + target.rendition;
   return target.kind;

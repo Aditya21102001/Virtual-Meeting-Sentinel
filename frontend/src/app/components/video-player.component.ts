@@ -1509,7 +1509,10 @@ export class VideoPlayerComponent implements OnDestroy {
       maxBufferSize: 60 * 1000 * 1000,
       // Start conservatively and let the ABR controller climb once it has measured throughput —
       // opening on the top rung is what causes the initial stall people read as "buffering".
+      // Disable testBandwidth so hls.js does not fetch the first/resumed segment twice (once
+      // as a throwaway bitrate probe on level 0, then again for playback).
       startLevel: -1,
+      testBandwidth: false,
       // OFF. When on, hls.js refuses any rendition taller than the <video> element, so a player
       // laid out ~360 px tall served 360p to everyone on every connection — the recording looked
       // permanently softer in the app than the same file played locally, and no amount of work on
