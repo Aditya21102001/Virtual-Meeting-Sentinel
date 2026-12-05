@@ -420,7 +420,7 @@ function ensureServerKey(): Promise<CryptoKey> {
     serverPublicKey = (async () => {
       const response = await fetch(`${environment.apiBase}/api/videos/key-exchange-parameters`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'text/plain' },
         body: '{}',
       });
       const { publicKey } = await response.json();
@@ -432,9 +432,11 @@ function ensureServerKey(): Promise<CryptoKey> {
 }
 
 async function postForResponse(url: string, body: unknown, signal?: AbortSignal): Promise<Response> {
+  // text/plain is CORS-safelisted, so cross-origin POST media/segment fetches run as a single
+  // request with zero OPTIONS preflight round-trip per segment.
   const response = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'text/plain' },
     body: JSON.stringify(body),
     signal,
   });

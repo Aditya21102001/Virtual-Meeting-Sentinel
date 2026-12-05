@@ -21,6 +21,7 @@ import com.agmsentinel.service.VideoLibraryService;
 import com.agmsentinel.service.VideoMediaStore;
 import com.agmsentinel.service.VideoUrlFactory;
 import com.agmsentinel.service.VideoWatchService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.core.io.Resource;
 import org.springframework.http.*;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
@@ -103,15 +104,18 @@ public class VideoController {
     private final VideoChapterService chapters;
     private final VideoWatchService watches;
     private final VideoContentKeyService contentKeys;
+    private final ObjectMapper json;
 
     public VideoController(VideoLibraryService library, VideoMediaStore media,
                           VideoUrlFactory urls, PlaybackTicketService tickets,
                           VideoEngagementService engagement,
                           VideoChapterService chapters,
                           VideoWatchService watches,
-                          VideoContentKeyService contentKeys) {
+                          VideoContentKeyService contentKeys,
+                          ObjectMapper json) {
         this.watches = watches;
         this.contentKeys = contentKeys;
+        this.json = json;
         this.library = library;
         this.media = media;
         this.urls = urls;
@@ -513,13 +517,16 @@ public class VideoController {
      * does. The caller never supplies a path.
      */
     @PostMapping({"/media", "/media/{label}"})
-    public ResponseEntity<byte[]> media(@RequestBody MediaRequest req,
+    public ResponseEntity<byte[]> media(@RequestBody String rawBody,
                                         @PathVariable(required = false) String label) {
+        // Accepts both application/json and text/plain so browser media fetches can use the
+        // CORS-safelisted text/plain Content-Type and skip the extra OPTIONS preflight per segment.
+        MediaRequest req = parseJsonBody(rawBody, MediaRequest.class);
         // `label` is cosmetic and deliberately ignored. The browser's network panel names a request
         // after its last path segment, so with everything posted to a bare /media the whole ladder
         // appeared as an indistinguishable column of "media" rows — the exact readability that GET
         // URLs gave for free and that moving to POST threw away. Carrying a label restores it
-        // (media_segment_00028, media_playlist_480p) without putting anything meaningful in the URL:
+        // (segment_720p_00028, playlist_480p) without putting anything meaningful in the URL:
         // the body is still the only authority, so nothing here can be tampered with by editing it.
         Video video = authorise(req.id(), req.ticket());
         String kind = req.kind() == null ? "" : req.kind();
@@ -619,7 +626,8 @@ public class VideoController {
      * the clear outside the two endpoints.
      */
     @PostMapping("/content-key")
-    public ResponseEntity<byte[]> contentKeyExchange(@RequestBody KeyExchangeRequest req) {
+    public ResponseEntity<byte[]> contentKeyExchange(@RequestBody String rawBody) {
+        KeyExchangeRequest req = parseJsonBody(rawBody, KeyExchangeRequest.class);
         Video video = authorise(req.id(), req.ticket());
         requireRendition(video, req.rendition());
 
@@ -641,6 +649,17 @@ public class VideoController {
                     .body(sealed);
         } catch (IllegalArgumentException badKey) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, badKey.getMessage());
+        }
+    }
+
+    private <T> T parseJsonBody(String rawBody, Class<T> type) {
+        if (rawBody == null || rawBody.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required.");
+        }
+        try {
+            return json.readValue(rawBody, type);
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid JSON payload.");
         }
     }
 

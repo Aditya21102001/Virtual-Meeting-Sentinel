@@ -51,6 +51,7 @@ describe('sealed-key-loader', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toContain('/api/videos/media/segment_720p_00017');
+    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual({ 'Content-Type': 'text/plain' });
     expect(capturedSignal?.aborted).toBe(false);
 
     loader.abort();
