@@ -1,6 +1,6 @@
 import { HttpClient, HttpContext, HttpContextToken } from "@angular/common/http";
 import { Injectable, computed, signal } from "@angular/core";
-import { catchError, finalize, of, timeout } from "rxjs";
+import { Subscription, catchError, finalize, of, timeout } from "rxjs";
 import { environment } from "../../environments/environment";
 
 export type BackendState =
@@ -23,7 +23,9 @@ export class BackendStatusService {
   private readonly startedAt = signal<number | null>(null);
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollSub: Subscription | null = null;
   private polling = false;
+  private pollInFlight = false;
 
   readonly status = this.state.asReadonly();
   readonly showNotice = computed(() => {
@@ -104,16 +106,19 @@ export class BackendStatusService {
   }
 
   private pollHealth(): void {
-    if (!this.polling || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    if (!this.polling || this.pollInFlight || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    this.pollInFlight = true;
 
-    this.http
+    this.pollSub = this.http
       .get(`${environment.apiBase}/health`, {
         context: new HttpContext().set(SKIP_BACKEND_RETRY, true),
       })
       .pipe(
-        timeout(15000),
+        timeout(45000),
         catchError(() => of(null)),
         finalize(() => {
+          this.pollInFlight = false;
+          this.pollSub = null;
           if (!this.polling) return;
           if (this.state() === "warming" && Date.now() - (this.startedAt() ?? Date.now()) >= COLD_START_WINDOW_MS) {
             this.state.set("unreachable");
@@ -128,6 +133,11 @@ export class BackendStatusService {
 
   private stopPolling(): void {
     this.polling = false;
+    if (this.pollSub !== null) {
+      this.pollSub.unsubscribe();
+      this.pollSub = null;
+    }
+    this.pollInFlight = false;
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;

@@ -991,11 +991,15 @@ def knowledge_file_path(filename: str) -> Path | None:
 
 
 _kb: KnowledgeBase | None = None
+_kb_lock = threading.Lock()
 
 
 def get_kb() -> KnowledgeBase:
     global _kb
     if _kb is None:
-        _kb = KnowledgeBase()
-        _kb.load()
+        with _kb_lock:
+            if _kb is None:
+                kb = KnowledgeBase()
+                kb.load()
+                _kb = kb
     return _kb

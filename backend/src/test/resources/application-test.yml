@@ -53,6 +53,9 @@ queue:
 board:
   refresh-ms: 3600000
 
+keep-alive:
+  enabled: false
+
 logging:
   level:
     org.hibernate.SQL: warn

@@ -1,49 +1,57 @@
 # Keeps the free-tier backend (Render/Koyeb) and AI service (Hugging Face Space) alive 24x7.
 #
 # Free PaaS instances sleep after ~15 min of inactivity. This cron pings their
-# health endpoints every 5-10 minutes, which is well inside that window. The pings
-# touch /health only — no model calls, no DB queries, no provider quota consumed.
+# health endpoints on a 5-minute schedule with a 120s timeout (--retry 2) so a
+# cold-booting container has enough time to finish starting.
 #
 # Default URLs are provided below. You can override them anytime via GitHub Repository Variables:
 #   Settings -> Secrets and variables -> Actions -> Variables:
 #   BACKEND_URL, AI_SERVICE_URL
+#
+# Note: GitHub Actions may throttle `schedule` workflows on public repos during peak load.
+# For zero-throttling 8-minute pings, also deploy `infra/keep-alive-worker` on Cloudflare Workers.
 
 name: Keep Application Warm 24x7
 
 on:
   schedule:
-    # Every 5 minutes to stay ahead of the 15-minute idle sleep timer even with GitHub scheduling jitter
+    # Every 5 minutes to stay ahead of the 15-minute idle sleep timer
     - cron: '*/5 * * * *'
   workflow_dispatch:           # Allow manual trigger for testing
 
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - name: Ping Backend
         run: |
-          TARGET_URL="${{ vars.BACKEND_URL }}"
-          if [ -z "$TARGET_URL" ]; then
-            TARGET_URL="https://virtual-meeting-sentinel.onrender.com"
+          BACKEND_URL="${{ vars.BACKEND_URL }}"
+          if [ -z "$BACKEND_URL" ]; then
+            BACKEND_URL="https://virtual-meeting-sentinel.onrender.com"
           fi
-          echo "Pinging backend at: $TARGET_URL/health"
-          # 60s timeout allows sleeping containers enough time to complete cold boot
+          echo "Pinging backend at: $BACKEND_URL/health"
+          # 120s timeout + 2 retries allows a sleeping container enough time to complete cold boot
           HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
-            --max-time 60 \
-            "$TARGET_URL/health" || true)
+            --max-time 120 --retry 2 --retry-delay 5 --retry-all-errors \
+            "$BACKEND_URL/health" || true)
           echo "Backend responded with HTTP status: $HTTP_CODE"
 
       - name: Ping AI Service
         run: |
-          TARGET_URL="${{ vars.AI_SERVICE_URL }}"
-          if [ -n "$TARGET_URL" ]; then
-            echo "Pinging AI service at: $TARGET_URL/health"
-            HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
-              --max-time 60 \
-              "$TARGET_URL/health" || true)
-            echo "AI service responded with HTTP status: $HTTP_CODE"
-          else
-            echo "No AI_SERVICE_URL configured; relying on backend's internal KeepAliveScheduler to keep AI service warm."
+          BACKEND_URL="${{ vars.BACKEND_URL }}"
+          if [ -z "$BACKEND_URL" ]; then
+            BACKEND_URL="https://virtual-meeting-sentinel.onrender.com"
           fi
-
+          AI_URL="${{ vars.AI_SERVICE_URL }}"
+          if [ -n "$AI_URL" ]; then
+            TARGET="$AI_URL/health"
+          else
+            # Fallback to backend's /health/ai bridge so the AI service stays warm too
+            TARGET="$BACKEND_URL/health/ai"
+          fi
+          echo "Pinging AI service via: $TARGET"
+          HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
+            --max-time 120 --retry 2 --retry-delay 5 --retry-all-errors \
+            "$TARGET" || true)
+          echo "AI wake probe responded with HTTP status: $HTTP_CODE"

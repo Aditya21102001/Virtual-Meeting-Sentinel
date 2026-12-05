@@ -1,12 +1,4 @@
-import {
-  Component,
-  HostListener,
-  computed,
-  effect,
-  signal,
-  untracked,
-  viewChild,
-} from "@angular/core";
+import { Component, HostListener, computed, effect, inject, signal, untracked, viewChild } from "@angular/core";
 import {
   RouterLink,
   RouterLinkActive,
@@ -15,7 +7,6 @@ import {
   NavigationError,
 } from "@angular/router";
 import { BUILD_INFO } from "../environments/build-info";
-import { environment } from "../environments/environment";
 import { HelpWidgetComponent } from "./components/help-widget.component";
 import { VideoPlayerComponent } from "./components/video-player.component";
 import { PlayerHostService } from "./services/player-host.service";
@@ -25,6 +16,7 @@ import { BackendStatusService } from "./services/backend-status";
 import { LoadingService } from "./services/loading.service";
 import { MeetingService } from "./services/meeting.service";
 import { DemoMeetingService } from "./services/demo-meeting.service";
+import { WarmupService } from "./services/warmup.service";
 
 @Component({
   selector: "app-root",
@@ -1044,28 +1036,10 @@ export class AppComponent {
       `Frontend built ${BUILD_INFO.builtAt} from commit ${BUILD_INFO.commit}`,
   );
 
-  /** What the backend reports about itself, or null until it answers. */
-  protected readonly apiVersion = signal<string | null>(null);
+  private readonly warmup = inject(WarmupService);
 
-  /**
-   * Ask the API what it is running.
-   *
-   * <p>Fails silently: the stamp is a diagnostic, and a footer that shows an error would be noise on
-   * every page for everyone. A backend that is asleep simply leaves the API half blank, which is
-   * itself informative.
-   */
-  private readonly loadApiVersion = effect(() => {
-    untracked(() => {
-      if (this.apiVersion() !== null) return;
-      fetch(`${environment.apiBase}/health`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((body) => {
-          const version = body?.version ?? body?.commit;
-          if (version) this.apiVersion.set(String(version));
-        })
-        .catch(() => undefined);
-    });
-  });
+  /** What the backend reports about itself, populated from WarmupService's single /health probe. */
+  protected readonly apiVersion = this.warmup.apiVersion;
 
   private readonly publishPlayer = effect(() => {
     const player = this.hostedPlayer() ?? null;

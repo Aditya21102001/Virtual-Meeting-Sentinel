@@ -65,6 +65,8 @@ class ApplicationContextLoadsTest {
                 "com.agmsentinel.service.MeetingReportService",
                 "com.agmsentinel.service.FeatureService",
                 "com.agmsentinel.service.AiClient",
+                "com.agmsentinel.service.KeepAliveScheduler",
+                "com.agmsentinel.config.KeepAliveProperties",
         }) {
             assertBeanPresent(type);
         }

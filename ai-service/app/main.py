@@ -180,8 +180,30 @@ def kafka_status() -> dict:
     return get_kafka_worker().status()
 
 
+def _wait_for_ready(timeout: float = 45.0) -> None:
+    """Wait briefly for background model + KB initialization before serving AI endpoints.
+
+    Prevents concurrent requests during cold boot from double-loading the ONNX model
+    (which would OOM a 512 MB container) or hitting an uninitialized KnowledgeBase.
+    /health and / do not call this so liveness probes always answer immediately.
+    """
+    if not _ready.is_set():
+        if not _ready.wait(timeout=timeout):
+            raise HTTPException(
+                status_code=503,
+                detail="AI service is still warming up; retry shortly.",
+                headers={"Retry-After": "5"},
+            )
+    if _boot_error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"AI service failed to initialize: {_boot_error}",
+        )
+
+
 @app.post("/ingest", response_model=IngestResponse)
 def ingest(req: IngestRequest) -> IngestResponse:
+    _wait_for_ready()
     embedding = get_embeddings().embed_query(req.text)
     # meeting_id partitions the search: the clusterer only ever compares this question
     # against centroids from the same meeting.
@@ -199,6 +221,7 @@ def ingest(req: IngestRequest) -> IngestResponse:
 
 @app.post("/draft", response_model=DraftResponse)
 def draft(req: DraftRequest) -> DraftResponse:
+    _wait_for_ready()
     result = get_kb().draft(req.cluster_id, req.representative_question,
                             meeting_id=req.meeting_id)
     # Cache the draft + its citations on the cluster so they ride along on the board push.
@@ -212,11 +235,15 @@ def draft(req: DraftRequest) -> DraftResponse:
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest) -> ChatResponse:
     """Shareholder-facing GenAI assistant — RAG-grounded answer over the annual report."""
+    _wait_for_ready()
     return get_kb().chat(req.message, meeting_id=req.meeting_id)
 
 
 @app.get("/knowledge/status")
 def knowledge_status() -> dict:
+    if not _ready.is_set():
+        return {"sources": [], "scoped_documents": {}, "chunks_indexed": 0, "ready": False, "warming": True}
+    _wait_for_ready()
     return get_kb().status()
 
 
@@ -243,6 +270,7 @@ async def knowledge_upload(
     meeting_id: str | None = Form(default=None),
 ) -> dict:
     """Ingest a source PDF (annual report or similar) — several may be indexed side by side."""
+    _wait_for_ready()
     if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
     data = await file.read()
@@ -277,6 +305,7 @@ def knowledge_transcript(req: TranscriptIndexRequest) -> dict:
 
     Re-indexing the same video replaces its passages rather than adding a second copy.
     """
+    _wait_for_ready()
     kb = get_kb()
     passages = kb.add_transcript(req.video_id, req.title, req.vtt,
                                  meeting_id=req.meeting_id)
@@ -301,6 +330,7 @@ def knowledge_remove(req: KnowledgeRemoveRequest) -> dict:
     Removing the last document leaves the empty-knowledge-base placeholder in place, so `ready`
     becomes false and /draft reports that it cannot find an answer in the available sources.
     """
+    _wait_for_ready()
     kb = get_kb()
     try:
         status = kb.remove_source(req.filename, active_meeting_id=req.meeting_id)
@@ -352,6 +382,7 @@ def search(req: SearchRequest) -> list[SearchHit]:
     milliseconds. It is the cheap half of what /draft does, exposed on its own because "show me where
     this was discussed" is a different question from "write me an answer".
     """
+    _wait_for_ready()
     return get_kb().search(req.query, req.k, meeting_id=req.meeting_id)
 
 

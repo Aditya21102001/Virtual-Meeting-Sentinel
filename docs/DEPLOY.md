@@ -167,40 +167,50 @@ and Fast2SMS (India, UPI top-up) are the closest.
 
 ## 5. Keep-warm — 24x7 uptime (beat cold starts)
 
-Free backends sleep after ~15 min idle. The application now has **three layers** of keep-alive,
-forming a complete chain that keeps everything awake around the clock:
+Free backends sleep after ~15 min idle. The application uses **four layers** of keep-alive and
+cold-boot optimization so services stay warm around the clock and recover quickly after deploys:
 
 ```
-GitHub Actions cron (every 10 min)  →  wakes Backend (/health)
-Backend KeepAliveScheduler (every 8 min)  →  wakes AI service (/health)
-Frontend WarmupService (on page load)  →  wakes Backend in background
+Cloudflare Worker (every 8 min)     →  wakes Backend + AI service (no cron throttling)
+GitHub Actions cron (every 5 min)   →  backup ping (--max-time 120 --retry 2)
+Backend KeepAliveScheduler (8 min)  →  self-pings RENDER_EXTERNAL_URL + AI service while awake
+Frontend WarmupService (on load)    →  single deduplicated /health wake probe
 ```
 
-### Layer 1: GitHub Actions cron (`.github/workflows/keep-warm.yml`)
+### Layer 1: Backend Self-Keep-Alive (`KeepAliveScheduler`)
 
-A scheduled workflow pings both services every 10 minutes. **Set up:**
-
-1. Go to your GitHub repo → **Settings → Secrets and variables → Actions → Variables**.
-2. Add two **repository variables** (not secrets — they're just URLs):
-   - `BACKEND_URL` = `https://virtual-meeting-sentinel.onrender.com`
-   - `AI_SERVICE_URL` = `https://<you>-agm-sentinel-ai.hf.space`
-3. Push the repo — the cron starts automatically.
-
-### Layer 2: Backend self-ping (`KeepAliveScheduler`)
-
-While the backend is running, it pings the AI service's `/health` every 8 minutes. This
-covers the case where the AI service is on a private network that GitHub Actions can't reach
-(Docker Compose, VPC). **Enabled by default; no setup needed.**
+While the Spring Boot backend is running, `KeepAliveScheduler` pings both:
+- `${RENDER_EXTERNAL_URL}/health` (auto-injected by Render, blank locally and in tests) through
+  Render's external edge every 8 minutes (`480000 ms`) to reset the 15-minute idle timer.
+- `${AI_SERVICE_URL}/health` on the same interval so the AI service never sleeps between logins.
 
 To disable (e.g. on always-on infra): set `KEEP_ALIVE_ENABLED=false`.
 
-### Layer 3: UptimeRobot (optional extra)
+### Layer 2: Cloudflare Worker (`infra/keep-alive-worker`) — Zero-Throttling External Cron
 
-If you want monitoring + alerting on top of the cron, add HTTP monitors at
-[UptimeRobot](https://uptimerobot.com) (free, no card), interval 5–10 min:
+GitHub Actions throttles `schedule` workflows on public repositories, so after a Render restart
+or deploy during an idle window, an external trigger is needed. Deploy the ready-made worker in
+[`infra/keep-alive-worker`](../infra/keep-alive-worker/README.md) on Cloudflare's free tier:
+
+```bash
+cd infra/keep-alive-worker
+npx wrangler login
+npx wrangler deploy
+```
+
+### Layer 3: GitHub Actions cron (`.github/workflows/keep-warm.yml`)
+
+Runs out of the box against `https://virtual-meeting-sentinel.onrender.com/health` and `/health/ai`
+(120s timeout + 2 retries). Optionally set repository variables `BACKEND_URL` and `AI_SERVICE_URL`
+under **Settings → Secrets and variables → Actions → Variables** to override the defaults.
+
+### Layer 4: UptimeRobot / cron-job.org (no-CLI alternative)
+
+If you prefer a UI over Wrangler CLI, add a free `GET` monitor every **5–10 minutes** on
+[cron-job.org](https://cron-job.org) or [UptimeRobot](https://uptimerobot.com) pointing at:
 
 - `<BACKEND_URL>/health`
-- `<AI_SERVICE_URL>/health`
+- `<AI_SERVICE_URL>/health` (or `<BACKEND_URL>/health/ai`)
 
 **Two caveats on keep-warm pings.**
 

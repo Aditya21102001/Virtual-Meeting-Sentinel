@@ -9,7 +9,11 @@ COPY src ./src
 # `package` uses the Spring-Boot-managed stable Jackson, so it resolves cleanly.
 # Verbose (no -q) so the platform build log shows real compilation — a real build
 # takes minutes; a sub-minute "build" means a cached layer shipped a stale jar.
-RUN mvn clean package -DskipTests
+#
+# Extract at build time with jarmode=tools so the low-CPU container skips nested
+# fat-JAR ZIP unpacking on every cold boot, and copy lib/ separately for layer caching.
+RUN mvn clean package -DskipTests \
+    && java -Djarmode=tools -jar target/*.jar extract --destination /build/extracted --application-filename app.jar
 
 FROM eclipse-temurin:21-jre
 
@@ -31,7 +35,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=build /app/target/*.jar app.jar
+COPY --from=build /build/extracted/lib ./lib
+COPY --from=build /build/extracted/app.jar ./app.jar
 ENV PORT=8080
 EXPOSE 8080
 # Cap the heap to a share of the container so the app doesn't OOM on a 512MB free tier.

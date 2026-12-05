@@ -288,21 +288,24 @@ board:
   refresh-ms: 10000
 
 # ---------------------------------------------------------------------------
-# Keep-alive — prevents the AI service from sleeping due to idle timeouts.
+# Keep-alive — prevents both this backend (via Render's external edge) and
+# the AI service from sleeping due to 15-minute idle timeouts.
 #
-# The backend pings /health at this interval for as long as it is running.
-# Combined with the external GitHub Actions cron that wakes the BACKEND,
-# this forms a complete keep-alive chain:
+#   - self-url binds RENDER_EXTERNAL_URL (auto-injected by Render, blank locally).
+#   - ai-enabled pings ${AI_SERVICE_URL}/health on the same interval.
+#   - External wake triggers (infra/keep-alive-worker + .github/workflows/keep-warm.yml)
+#     ensure recovery if the host restarts or deploys during an idle window.
 #
-#   GitHub Actions (every 10 min) → wakes Backend
-#   Backend KeepAliveScheduler (every 8 min) → wakes AI service
-#
-# Set enabled=false when both services run on always-on infrastructure.
+# Set KEEP_ALIVE_ENABLED=false on always-on infrastructure or in tests.
 # ---------------------------------------------------------------------------
 keep-alive:
   enabled: ${KEEP_ALIVE_ENABLED:true}
-  interval-ms: ${KEEP_ALIVE_INTERVAL_MS:240000}       # 4 min — aggressively keeps AI service awake
+  interval-ms: ${KEEP_ALIVE_INTERVAL_MS:480000}           # 8 min — inside a 15 min idle timeout
   initial-delay-ms: ${KEEP_ALIVE_INITIAL_DELAY_MS:30000}  # 30s after boot
+  self-url: ${RENDER_EXTERNAL_URL:}
+  self-health-path: ${KEEP_ALIVE_SELF_HEALTH_PATH:/health}
+  ai-enabled: ${KEEP_ALIVE_AI_ENABLED:true}
+  ping-timeout-ms: ${KEEP_ALIVE_PING_TIMEOUT_MS:15000}
 
 management:
   endpoints:

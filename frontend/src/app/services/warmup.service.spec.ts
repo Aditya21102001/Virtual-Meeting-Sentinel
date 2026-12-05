@@ -72,4 +72,21 @@ describe('WarmupService', () => {
     expect(service.phase()).toBe('ready');
     expect(backendStatus.markSuccess).toHaveBeenCalled();
   });
+
+  it('captures apiVersion from the single /health response and ignores duplicate warmUp()', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ status: 'UP', version: '1.0.0' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    service.warmUp();
+    service.warmUp();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(service.apiVersion()).toBe('1.0.0');
+    const healthCalls = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/health'));
+    expect(healthCalls).toHaveLength(1);
+  });
 });

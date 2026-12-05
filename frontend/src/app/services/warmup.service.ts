@@ -29,11 +29,13 @@ export class WarmupService {
   readonly startedAt = signal<number | null>(null);
   readonly elapsedSec = signal<number>(0);
   readonly aiReady = signal<boolean>(false);
+  readonly apiVersion = signal<string | null>(null);
   readonly statusMessage = signal<string>('Standby');
 
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private elapsedTimer: ReturnType<typeof setInterval> | null = null;
   private isWarming = false;
+  private inFlight = false;
 
   /**
    * Start the background wake-up sequence.
@@ -69,13 +71,15 @@ export class WarmupService {
   }
 
   private async pingHealth(): Promise<void> {
-    if (this.phase() === 'ready') return;
+    if (this.phase() === 'ready' || this.inFlight) return;
+    this.inFlight = true;
 
     const t0 = Date.now();
     try {
-      // 15s timeout per probe attempt
+      // 45s timeout so a single cold-booting Render container can finish starting
+      // without being aborted and re-queued mid-boot.
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timeoutId = controller ? setTimeout(() => controller.abort(), 15000) : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 45000) : null;
 
       const res = await fetch(`${environment.apiBase}/health`, {
         method: 'GET',
@@ -89,17 +93,25 @@ export class WarmupService {
 
       if (res.ok) {
         const latency = Math.max(1, Date.now() - t0);
+        const body = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+        const version = body?.version ?? body?.commit;
+        if (version) {
+          this.apiVersion.set(String(version));
+        }
         this.onSuccess(latency);
         return;
       }
     } catch {
       // Swallowed: expected while the Render instance is provisioning or restarting
+    } finally {
+      this.inFlight = false;
     }
 
     // Still warming up — schedule next poll
     if (this.phase() !== 'ready') {
       const elapsed = this.elapsedSec();
       if (elapsed > 180) {
+        this.isWarming = false;
         this.phase.set('failed');
         this.statusMessage.set('Cloud engine response timed out after 3 minutes.');
         this.clearTimers();
@@ -117,6 +129,7 @@ export class WarmupService {
   }
 
   private onSuccess(latency: number): void {
+    this.isWarming = false;
     this.clearTimers();
     this.phase.set('ready');
     this.pingMs.set(latency);

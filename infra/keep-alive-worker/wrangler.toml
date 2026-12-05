@@ -1,0 +1,14 @@
+name = "virtual-meeting-sentinel-keep-alive"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[triggers]
+# Runs every 8 minutes — well inside Render's 15-minute idle sleep timer.
+crons = ["*/8 * * * *"]
+
+[vars]
+BACKEND_HEALTH_URL = "https://virtual-meeting-sentinel.onrender.com/health"
+BACKEND_AI_HEALTH_URL = "https://virtual-meeting-sentinel.onrender.com/health/ai"
+# Optional: set to your direct AI service URL (e.g. https://<you>-agm-sentinel-ai.hf.space/health).
+# When left empty, the worker pings BACKEND_AI_HEALTH_URL to wake the AI service via the backend.
+AI_HEALTH_URL = ""

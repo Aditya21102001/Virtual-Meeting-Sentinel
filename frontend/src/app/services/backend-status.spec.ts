@@ -1,5 +1,5 @@
 import "@angular/compiler";
-import { of } from "rxjs";
+import { of, Subject } from "rxjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendStatusService, SKIP_BACKEND_RETRY } from "./backend-status";
 
@@ -46,5 +46,22 @@ describe("BackendStatusService", () => {
     expect(http.get).toHaveBeenCalledTimes(1);
     const requestOptions = http.get.mock.calls[0][1];
     expect(requestOptions.context.get(SKIP_BACKEND_RETRY)).toBe(true);
+  });
+
+  it("does not fire overlapping /health requests across repeated markUnavailable() calls", () => {
+    vi.useFakeTimers();
+    const pending$ = new Subject();
+    http.get.mockReturnValue(pending$.asObservable());
+
+    service.markUnavailable();
+    vi.advanceTimersByTime(0);
+    service.markUnavailable();
+    service.markUnavailable();
+    vi.advanceTimersByTime(0);
+
+    expect(http.get).toHaveBeenCalledTimes(1);
+    pending$.next({ status: "UP" });
+    pending$.complete();
+    expect(service.status()).toBe("ready");
   });
 });
