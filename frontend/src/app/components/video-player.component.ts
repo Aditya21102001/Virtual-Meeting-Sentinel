@@ -36,6 +36,24 @@ interface QualityOption {
 
 type SettingsView = 'main' | 'speed' | 'quality';
 
+type BezelIcon =
+  | 'play'
+  | 'pause'
+  | 'replay'
+  | 'vol-high'
+  | 'vol-low'
+  | 'vol-mute'
+  | 'speed'
+  | 'cc'
+  | 'loop'
+  | 'frame-back'
+  | 'frame-fwd';
+
+interface CenterBezel {
+  kind: BezelIcon;
+  label?: string;
+}
+
 /**
  * The video player: adaptive HLS playback with YouTube-style UI, deferred scrubbing,
  * double-tap seek ripples, hold-to-2× speed, segmented chapters, and full keyboard shortcuts.
@@ -85,7 +103,7 @@ type SettingsView = 'main' | 'speed' | 'quality';
         (pointerleave)="cancelHoldSpeed()"
       ></video>
 
-      <!-- Double-tap / J-L / Arrow seek ripple overlays (left & right). -->
+      <!-- Double-tap / J-L / Arrow seek ripple overlays (left & right) with animated SVG chevrons. -->
       @if (seekFeedback(); as fb) {
         <div
           class="seek-ripple"
@@ -93,52 +111,220 @@ type SettingsView = 'main' | 'speed' | 'quality';
           [class.right]="fb.side === 'right'"
           aria-hidden="true"
         >
-          <div class="seek-chevrons">
+          <div class="seek-chevrons" [class.reverse]="fb.side === 'left'">
             @if (fb.side === 'left') {
-              <span>‹‹‹</span>
+              <svg class="chev c3" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M15.5 5 8.5 12l7 7V5z" />
+              </svg>
+              <svg class="chev c2" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M15.5 5 8.5 12l7 7V5z" />
+              </svg>
+              <svg class="chev c1" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M15.5 5 8.5 12l7 7V5z" />
+              </svg>
             } @else {
-              <span>›››</span>
+              <svg class="chev c1" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M8.5 5v14l7-7-7-7z" />
+              </svg>
+              <svg class="chev c2" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M8.5 5v14l7-7-7-7z" />
+              </svg>
+              <svg class="chev c3" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M8.5 5v14l7-7-7-7z" />
+              </svg>
             }
           </div>
           <span class="seek-label">{{ fb.seconds }} seconds</span>
         </div>
       }
 
-      <!-- Top-center hold-to-2x / keyboard feedback bezel (volume, mute, speed). -->
+      <!-- Top-center hold-to-2x / fine-scrubbing / keyboard feedback pill. -->
       @if (holdSpeedActive()) {
         <div class="top-pill" aria-live="polite">
           <span>2× speed</span>
           <span class="pill-arrows">››</span>
         </div>
+      } @else if (isScrubbing()) {
+        <div class="top-pill" aria-live="polite">
+          @if (fineScrubbing()) {
+            <span>Fine scrubbing · 0.25×</span>
+          } @else {
+            <span>Pull up for fine scrubbing</span>
+          }
+        </div>
       } @else if (bezelToast(); as toast) {
         <div class="top-pill" aria-live="polite">{{ toast }}</div>
       }
 
-      <!-- Center animated play/pause bezel flash, plus initial play affordance & buffering spinner. -->
+      <!-- Top floating HUD: video title + floating quick-action icons (share, lock, shortcuts). -->
+      @if (!fatalError() && !screenLocked()) {
+        <div class="top-chrome" (click)="$event.stopPropagation()">
+          <div class="yt-top-title" [title]="card().video.title">{{ card().video.title }}</div>
+          <div class="top-actions">
+            <button
+              class="icon top-fab"
+              type="button"
+              (click)="copyShareUrl(true)"
+              aria-label="Copy link at current time"
+              data-tip="Share link at current time"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92s2.92-1.31 2.92-2.92-1.31-2.92-2.92-2.92z" />
+              </svg>
+            </button>
+            <button
+              class="icon top-fab"
+              type="button"
+              (click)="toggleScreenLock()"
+              aria-label="Lock screen"
+              data-tip="Lock screen"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M12 17a2 2 0 0 0 2-2c0-1.1-.9-2-2-2s-2 .9-2 2 .9 2 2 2zm6-9h-1V6a5 5 0 0 0-10 0v2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2zM9 6a3 3 0 0 1 6 0v2H9V6zm9 14H6V10h12v10z" />
+              </svg>
+            </button>
+            <button
+              class="icon top-fab tip-right"
+              type="button"
+              (click)="toggleShortcuts()"
+              aria-label="Keyboard shortcuts (?)"
+              data-tip="Keyboard shortcuts (?)"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M11 18h2v-2h-2v2zm1-16C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-14a4 4 0 0 0-4 4h2a2 2 0 1 1 2 2c-1.1 0-2 .9-2 2v1h2v-1a4 4 0 0 0 0-8z" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      }
+
+      @if (screenLocked()) {
+        <button
+          class="lock-pill"
+          type="button"
+          (click)="toggleScreenLock(); $event.stopPropagation()"
+          aria-label="Unlock player controls"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+            <path d="M18 8h-1V6a5 5 0 0 0-9.9-1h2.05A3 3 0 0 1 15 6v2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2zm0 12H6V10h12v10z" />
+          </svg>
+          <span>Screen locked · Tap to unlock</span>
+        </button>
+      }
+
+      <!-- Center animated YouTube bezel flash (play, pause, replay, mute, volume, speed, cc, loop, frame). -->
       @if (centerFlash(); as flash) {
-        <div class="center-flash" aria-hidden="true">
-          @if (flash === 'play') {
-            <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor">
-              <path d="M8 5v14l11-7z" />
-            </svg>
-          } @else {
-            <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor">
-              <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
-            </svg>
+        <div class="center-flash" [class.with-label]="!!flash.label" aria-hidden="true">
+          @switch (flash.kind) {
+            @case ('play') {
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor">
+                <path d="M8 5v14l11-7z" />
+              </svg>
+            }
+            @case ('pause') {
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor">
+                <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
+              </svg>
+            }
+            @case ('replay') {
+              <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor">
+                <path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z" />
+              </svg>
+            }
+            @case ('vol-mute') {
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z" />
+              </svg>
+            }
+            @case ('vol-low') {
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                <path d="M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z" />
+              </svg>
+            }
+            @case ('vol-high') {
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" />
+              </svg>
+            }
+            @case ('speed') {
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                <path d="m4 18 8.5-6L4 6v12zm9-12v12l8.5-6L13 6z" />
+              </svg>
+            }
+            @case ('cc') {
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                <path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1c0 .55-.45 1-1 1H7c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1c0 .55-.45 1-1 1h-3c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1z" />
+              </svg>
+            }
+            @case ('loop') {
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                <path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z" />
+              </svg>
+            }
+            @case ('frame-back') {
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor">
+                <path d="M6 6h2v12H6zm3.5 6 8.5 6V6z" />
+              </svg>
+            }
+            @case ('frame-fwd') {
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor">
+                <path d="m6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z" />
+              </svg>
+            }
+          }
+          @if (flash.label) {
+            <span class="center-flash-label">{{ flash.label }}</span>
           }
         </div>
       }
 
-      @if (!playing() && !fatalError() && !isScrubbing()) {
-        <button class="yt-big-play" type="button" (click)="togglePlay()" aria-label="Play">
-          <svg viewBox="0 0 68 48" width="68" height="48" aria-hidden="true">
-            <path
-              class="yt-big-play-bg"
-              d="M66.52 7.74c-.78-2.93-2.49-5.41-5.42-6.19C55.79.13 34 0 34 0S12.21.13 6.9 1.55c-2.93.78-4.63 3.26-5.42 6.19C.06 13.05 0 24 0 24s.06 10.95 1.48 16.26c.78 2.93 2.49 5.41 5.42 6.19C12.21 47.87 34 48 34 48s21.79-.13 27.1-1.55c2.93-.78 4.64-3.26 5.42-6.19C67.94 34.95 68 24 68 24s-.06-10.95-1.48-16.26z"
-            />
-            <path d="M45 24L27 14v20" fill="#fff" />
-          </svg>
-        </button>
+      <!-- Floating center transport icons (skip -10s, play/pause/replay, skip +10s). -->
+      @if (!fatalError() && !isScrubbing() && !screenLocked() && (!playing() || hasEnded())) {
+        <div class="center-transport" (click)="$event.stopPropagation()">
+          <button
+            class="float-skip"
+            type="button"
+            (click)="skip(-10, true)"
+            aria-label="Rewind 10 seconds"
+            title="Rewind 10 seconds (j)"
+          >
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor">
+              <path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z" />
+            </svg>
+            <span>10</span>
+          </button>
+
+          @if (hasEnded()) {
+            <button class="yt-big-replay" type="button" (click)="replay()" aria-label="Replay">
+              <svg viewBox="0 0 24 24" width="34" height="34" fill="currentColor" aria-hidden="true">
+                <path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z" />
+              </svg>
+            </button>
+          } @else {
+            <button class="yt-big-play" type="button" (click)="togglePlay()" aria-label="Play">
+              <svg viewBox="0 0 68 48" width="68" height="48" aria-hidden="true">
+                <path
+                  class="yt-big-play-bg"
+                  d="M66.52 7.74c-.78-2.93-2.49-5.41-5.42-6.19C55.79.13 34 0 34 0S12.21.13 6.9 1.55c-2.93.78-4.63 3.26-5.42 6.19C.06 13.05 0 24 0 24s.06 10.95 1.48 16.26c.78 2.93 2.49 5.41 5.42 6.19C12.21 47.87 34 48 34 48s21.79-.13 27.1-1.55c2.93-.78 4.64-3.26 5.42-6.19C67.94 34.95 68 24 68 24s-.06-10.95-1.48-16.26z"
+                />
+                <path d="M45 24L27 14v20" fill="#fff" />
+              </svg>
+            </button>
+          }
+
+          <button
+            class="float-skip"
+            type="button"
+            (click)="skip(10, true)"
+            aria-label="Forward 10 seconds"
+            title="Forward 10 seconds (l)"
+          >
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor">
+              <path d="m12 5V1l5 5-5 5V7c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6h2c0 4.42-3.58 8-8 8s-8-3.58-8-8 3.58-8 8-8z" />
+            </svg>
+            <span>10</span>
+          </button>
+        </div>
       }
       @if (buffering() && playing()) {
         <div class="spinner" aria-label="Buffering"></div>
@@ -275,6 +461,10 @@ type SettingsView = 'main' | 'speed' | 'quality';
               <span>Picture-in-Picture</span>
             </button>
           }
+          <button type="button" role="menuitem" (click)="shortcutsOpen.set(true); closeContextMenu()">
+            <span>Keyboard shortcuts</span>
+            <span>?</span>
+          </button>
           <button type="button" role="menuitem" (click)="statsOpen.set(!statsOpen()); closeContextMenu()">
             <span>Stats for nerds</span>
             <span>{{ statsOpen() ? '✓' : '' }}</span>
@@ -282,22 +472,52 @@ type SettingsView = 'main' | 'speed' | 'quality';
         </div>
       }
 
+      <!-- Keyboard shortcuts overlay (YouTube ? modal) -->
+      @if (shortcutsOpen()) {
+        <div class="kb-modal" (click)="$event.stopPropagation()" role="dialog" aria-label="Keyboard shortcuts">
+          <div class="kb-head">
+            <strong>Keyboard shortcuts</strong>
+            <button class="icon" type="button" (click)="shortcutsOpen.set(false)" aria-label="Close shortcuts">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                <path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+              </svg>
+            </button>
+          </div>
+          <div class="kb-grid">
+            <div><kbd>Space</kbd> / <kbd>K</kbd><span>Play / Pause</span></div>
+            <div><kbd>J</kbd> / <kbd>L</kbd><span>Seek ±10s</span></div>
+            <div><kbd>←</kbd> / <kbd>→</kbd><span>Seek ±5s</span></div>
+            <div><kbd>Ctrl</kbd> + <kbd>←</kbd>/<kbd>→</kbd><span>Prev / Next chapter</span></div>
+            <div><kbd>0</kbd>–<kbd>9</kbd><span>Jump to 0%–90%</span></div>
+            <div><kbd>Home</kbd> / <kbd>End</kbd><span>Start / End</span></div>
+            <div><kbd>,</kbd> / <kbd>.</kbd><span>Frame step ±1</span></div>
+            <div><kbd>&lt;</kbd> / <kbd>&gt;</kbd><span>Speed − / +</span></div>
+            <div><kbd>↑</kbd> / <kbd>↓</kbd><span>Volume ±5%</span></div>
+            <div><kbd>M</kbd><span>Mute / Unmute</span></div>
+            <div><kbd>C</kbd><span>Captions</span></div>
+            <div><kbd>F</kbd> / <kbd>T</kbd> / <kbd>I</kbd><span>Fullscreen / Theater / PiP</span></div>
+          </div>
+        </div>
+      }
+
       <!-- YouTube Control Bar -->
-      <div class="controls" (click)="$event.stopPropagation()">
-        <!-- Scrubber: chapter segments, hover ghost, buffered track, YouTube red played track, clamped filmstrip preview -->
-        <div
-          class="scrub"
-          #scrub
-          role="slider"
-          aria-label="Seek"
-          [attr.aria-valuemin]="0"
-          [attr.aria-valuemax]="duration()"
-          [attr.aria-valuenow]="displayTime()"
-          [attr.aria-valuetext]="timecode(displayTime()) + ' of ' + timecode(duration())"
-          (pointerdown)="startScrub($event)"
-          (pointermove)="onScrubHover($event)"
-          (pointerleave)="onScrubLeave()"
-        >
+      @if (!screenLocked()) {
+        <div class="controls" (click)="$event.stopPropagation()">
+          <!-- Scrubber: chapter segments, hover ghost, buffered track, YouTube red played track, clamped filmstrip preview -->
+          <div
+            class="scrub"
+            #scrub
+            tabindex="0"
+            role="slider"
+            aria-label="Seek"
+            [attr.aria-valuemin]="0"
+            [attr.aria-valuemax]="duration()"
+            [attr.aria-valuenow]="displayTime()"
+            [attr.aria-valuetext]="timecode(displayTime()) + ' of ' + timecode(duration())"
+            (pointerdown)="startScrub($event)"
+            (pointermove)="onScrubHover($event)"
+            (pointerleave)="onScrubLeave()"
+          >
           <div class="track" [class.has-chapters]="chapterSpans().length > 0">
             @for (range of bufferedRanges(); track range.start) {
               <div
@@ -349,50 +569,54 @@ type SettingsView = 'main' | 'speed' | 'quality';
           }
         </div>
 
-        <div class="buttons">
-          <!-- Play / Pause -->
-          <button
-            class="icon"
-            type="button"
-            (click)="togglePlay()"
-            [attr.aria-label]="playing() ? 'Pause (k)' : 'Play (k)'"
-            [title]="playing() ? 'Pause (k)' : 'Play (k)'"
-          >
-            @if (playing()) {
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
-                <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
-              </svg>
-            } @else {
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
-                <path d="M8 5v14l11-7z" />
-              </svg>
-            }
-          </button>
-
-          <!-- Next recording (YouTube-style Shift+N when queue has another item) -->
-          @if (host.upNext(); as next) {
+          <div class="buttons">
+            <!-- Play / Pause / Replay -->
             <button
-              class="icon"
+              class="icon tip-left"
               type="button"
-              (click)="playNextRecording()"
-              aria-label="Next recording (Shift+N)"
-              [title]="'Next: ' + next.video.title + ' (Shift+N)'"
+              (click)="hasEnded() ? replay() : togglePlay()"
+              [attr.aria-label]="hasEnded() ? 'Replay (k)' : playing() ? 'Pause (k)' : 'Play (k)'"
+              [attr.data-tip]="hasEnded() ? 'Replay (k)' : playing() ? 'Pause (k)' : 'Play (k)'"
             >
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
-                <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" />
-              </svg>
+              @if (hasEnded()) {
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                  <path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z" />
+                </svg>
+              } @else if (playing()) {
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                  <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
+                </svg>
+              } @else {
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                  <path d="M8 5v14l11-7z" />
+                </svg>
+              }
             </button>
-          }
 
-          <!-- Volume (hover/focus expands slider just like YouTube) -->
-          <div class="volume" [class.open]="volumeActive()">
-            <button
-              class="icon"
-              type="button"
-              (click)="toggleMute()"
-              [attr.aria-label]="muted() ? 'Unmute (m)' : 'Mute (m)'"
-              [title]="muted() ? 'Unmute (m)' : 'Mute (m)'"
-            >
+            <!-- Next recording (YouTube-style Shift+N when queue has another item) -->
+            @if (host.upNext(); as next) {
+              <button
+                class="icon"
+                type="button"
+                (click)="playNextRecording()"
+                aria-label="Next recording (Shift+N)"
+                [attr.data-tip]="'Next: ' + next.video.title + ' (Shift+N)'"
+              >
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                  <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" />
+                </svg>
+              </button>
+            }
+
+            <!-- Volume (hover/focus expands slider just like YouTube) -->
+            <div class="volume" [class.open]="volumeActive()">
+              <button
+                class="icon"
+                type="button"
+                (click)="toggleMute()"
+                [attr.aria-label]="muted() ? 'Unmute (m)' : 'Mute (m)'"
+                [attr.data-tip]="muted() ? 'Unmute (m)' : 'Mute (m)'"
+              >
               @if (muted() || volume() === 0) {
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
                   <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z" />
@@ -440,66 +664,66 @@ type SettingsView = 'main' | 'speed' | 'quality';
 
           <span class="spacer"></span>
 
-          <!-- Autoplay switch (when a queue exists) -->
-          @if (host.upNext()) {
-            <button
-              class="autoplay-toggle"
-              type="button"
-              [class.on]="host.autoplayNext()"
-              (click)="host.autoplayNext.set(!host.autoplayNext())"
-              [attr.aria-pressed]="host.autoplayNext()"
-              title="Autoplay is on/off"
-              aria-label="Toggle autoplay"
-            >
-              <span class="autoplay-track"><span class="autoplay-thumb"></span></span>
-            </button>
-          }
+            <!-- Autoplay switch (when a queue exists) -->
+            @if (host.upNext()) {
+              <button
+                class="autoplay-toggle"
+                type="button"
+                [class.on]="host.autoplayNext()"
+                (click)="host.autoplayNext.set(!host.autoplayNext())"
+                [attr.aria-pressed]="host.autoplayNext()"
+                [attr.data-tip]="host.autoplayNext() ? 'Autoplay is on' : 'Autoplay is off'"
+                aria-label="Toggle autoplay"
+              >
+                <span class="autoplay-track"><span class="autoplay-thumb"></span></span>
+              </button>
+            }
 
-          <!-- Subtitles / CC (YouTube red underline when active) -->
-          @if (cues().length) {
-            <button
-              class="icon cc-btn"
-              type="button"
-              [class.cc-on]="captionsOn()"
-              (click)="toggleCaptions()"
-              [attr.aria-label]="captionsOn() ? 'Hide captions (c)' : 'Show captions (c)'"
-              [attr.aria-pressed]="captionsOn()"
-              title="Subtitles/closed captions (c)"
-            >
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
-                <path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1c0 .55-.45 1-1 1H7c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1c0 .55-.45 1-1 1h-3c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1z" />
-              </svg>
-            </button>
-          }
+            <!-- Subtitles / CC (YouTube red underline when active) -->
+            @if (cues().length) {
+              <button
+                class="icon cc-btn"
+                type="button"
+                [class.cc-on]="captionsOn()"
+                (click)="toggleCaptions()"
+                [attr.aria-label]="captionsOn() ? 'Hide captions (c)' : 'Show captions (c)'"
+                [attr.aria-pressed]="captionsOn()"
+                data-tip="Subtitles/closed captions (c)"
+              >
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                  <path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1c0 .55-.45 1-1 1H7c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1c0 .55-.45 1-1 1h-3c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1z" />
+                </svg>
+              </button>
+            }
 
-          <!-- Chapters list toggle -->
-          @if (chapterSpans().length) {
-            <button
-              class="icon"
-              type="button"
-              [class.on]="chaptersOpen()"
-              (click)="chaptersOpen.set(!chaptersOpen())"
-              [attr.aria-label]="chaptersOpen() ? 'Hide chapters' : 'Show chapters'"
-              [attr.aria-pressed]="chaptersOpen()"
-              title="Chapters"
-            >
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
-                <path d="M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z" />
-              </svg>
-            </button>
-          }
+            <!-- Chapters list toggle -->
+            @if (chapterSpans().length) {
+              <button
+                class="icon"
+                type="button"
+                [class.on]="chaptersOpen()"
+                (click)="chaptersOpen.set(!chaptersOpen())"
+                [attr.aria-label]="chaptersOpen() ? 'Hide chapters' : 'Show chapters'"
+                [attr.aria-pressed]="chaptersOpen()"
+                data-tip="Chapters"
+              >
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                  <path d="M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z" />
+                </svg>
+              </button>
+            }
 
-          <!-- YouTube Settings Gear Menu (Speed, Quality, Loop, Rotate, Stats for nerds) -->
-          <div class="menu-wrap">
-            <button
-              class="icon gear-btn"
-              type="button"
-              [class.open]="settingsOpen()"
-              (click)="toggleSettings()"
-              aria-label="Settings"
-              [attr.aria-expanded]="settingsOpen()"
-              title="Settings"
-            >
+            <!-- YouTube Settings Gear Menu (Speed, Quality, Loop, Rotate, Shortcuts, Stats) -->
+            <div class="menu-wrap">
+              <button
+                class="icon gear-btn"
+                type="button"
+                [class.open]="settingsOpen()"
+                (click)="toggleSettings()"
+                aria-label="Settings"
+                [attr.aria-expanded]="settingsOpen()"
+                [attr.data-tip]="settingsOpen() ? '' : 'Settings'"
+              >
               <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
                 <path d="M19.14 12.94c.04-.31.06-.63.06-.94 0-.31-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.31-.07.63-.07.94s.02.63.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z" />
               </svg>
@@ -529,6 +753,10 @@ type SettingsView = 'main' | 'speed' | 'quality';
                     <span class="yt-row-label">Rotate video</span>
                     <span class="yt-row-val">{{ rotation() }}°</span>
                   </button>
+                  <button type="button" class="yt-row" (click)="shortcutsOpen.set(true); settingsOpen.set(false)">
+                    <span class="yt-row-label">Keyboard shortcuts</span>
+                    <span class="yt-row-val">?</span>
+                  </button>
                   <button type="button" class="yt-row" (click)="statsOpen.set(!statsOpen()); settingsOpen.set(false)">
                     <span class="yt-row-label">Stats for nerds</span>
                     <span class="yt-row-val">{{ statsOpen() ? 'On' : 'Off' }}</span>
@@ -537,6 +765,21 @@ type SettingsView = 'main' | 'speed' | 'quality';
                   <button type="button" class="yt-subhead" (click)="settingsView.set('main')">
                     ‹ Playback speed
                   </button>
+                  <div class="yt-custom-speed">
+                    <div class="yt-custom-head">
+                      <span>Custom</span>
+                      <span>{{ speed() }}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.25"
+                      max="2"
+                      step="0.05"
+                      [value]="speed()"
+                      (input)="setCustomSpeed($event)"
+                      aria-label="Custom playback speed"
+                    />
+                  </div>
                   @for (option of SPEEDS; track option) {
                     <button
                       type="button"
@@ -579,7 +822,7 @@ type SettingsView = 'main' | 'speed' | 'quality';
               type="button"
               (click)="togglePip()"
               aria-label="Picture in picture (p / i)"
-              title="Miniplayer / Picture-in-Picture (p)"
+              data-tip="Miniplayer (i)"
             >
               <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
                 <path d="M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z" />
@@ -596,7 +839,7 @@ type SettingsView = 'main' | 'speed' | 'quality';
               (click)="toggleTheater()"
               [attr.aria-label]="theater() ? 'Default view (t)' : 'Theater mode (t)'"
               [attr.aria-pressed]="theater()"
-              title="Theater mode (t)"
+              [attr.data-tip]="theater() ? 'Default view (t)' : 'Theater mode (t)'"
             >
               <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
                 @if (theater()) {
@@ -610,11 +853,11 @@ type SettingsView = 'main' | 'speed' | 'quality';
 
           <!-- Fullscreen -->
           <button
-            class="icon"
+            class="icon tip-right"
             type="button"
             (click)="toggleFullscreen()"
             [attr.aria-label]="isFullscreen() ? 'Exit fullscreen (f)' : 'Fullscreen (f)'"
-            title="Fullscreen (f)"
+            [attr.data-tip]="isFullscreen() ? 'Exit fullscreen (f)' : 'Fullscreen (f)'"
           >
             @if (isFullscreen()) {
               <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
@@ -627,12 +870,13 @@ type SettingsView = 'main' | 'speed' | 'quality';
             }
           </button>
         </div>
-      </div>
+        </div>
+      }
     </div>
 
     <p class="shortcuts muted">
-      <strong>Keys:</strong> Space / K play/pause · ←/→ 5s · J/L 10s · ↑/↓ volume · M mute · C captions
-      · &lt;/&gt; speed · F fullscreen · T theater · P/I PiP · Shift+N next · 0–9 jump to % · , / . frame step · hold video 2×
+      <strong>Keys:</strong> Space / K play/pause · ←/→ 5s · J/L 10s · Ctrl+←/→ chapter · ↑/↓ volume · M mute
+      · C captions · &lt;/&gt; speed · F fullscreen · T theater · P/I PiP · Shift+N next · 0–9 jump to % · ,/. frame · hold 2× · ? help
     </p>
   `,
   styles: [
@@ -664,18 +908,143 @@ type SettingsView = 'main' | 'speed' | 'quality';
         object-fit: contain;
       }
 
-      /* ---- YouTube big red play button + center flash + seek ripples ---- */
-      .yt-big-play {
+      /* ---- YouTube top floating HUD & quick-action icons ---- */
+      .top-chrome {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 12px 26px;
+        background: linear-gradient(rgba(0, 0, 0, 0.72), transparent);
+        transition: opacity 0.2s ease;
+        z-index: 4;
+        pointer-events: none;
+      }
+      .top-chrome > * {
+        pointer-events: auto;
+      }
+      .controls-hidden .top-chrome {
+        opacity: 0;
+        pointer-events: none;
+      }
+      .controls-hidden .top-chrome > * {
+        pointer-events: none;
+      }
+      .yt-top-title {
+        color: #f1f1f1;
+        font-size: 14px;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+      }
+      .top-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .top-fab {
+        width: 34px;
+        height: 34px;
+        border-radius: 50%;
+        background: rgba(15, 15, 15, 0.45);
+        backdrop-filter: blur(4px);
+      }
+      .top-fab:hover {
+        background: rgba(255, 255, 255, 0.2);
+      }
+      .lock-pill {
+        position: absolute;
+        bottom: 18px;
+        left: 50%;
+        transform: translateX(-50%);
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 14px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        background: rgba(15, 15, 15, 0.82);
+        color: #fff;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        z-index: 9;
+      }
+      .lock-pill:hover {
+        background: rgba(255, 255, 255, 0.2);
+      }
+
+      /* ---- YouTube big red play / replay + center floating skip transport ---- */
+      .center-transport {
         position: absolute;
         inset: 0;
         margin: auto;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 28px;
+        pointer-events: none;
+        z-index: 3;
+      }
+      .center-transport > button {
+        pointer-events: auto;
+      }
+      .float-skip {
+        position: relative;
+        width: 44px;
+        height: 44px;
+        border-radius: 50%;
+        border: none;
+        background: rgba(15, 15, 15, 0.56);
+        color: #fff;
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        opacity: 0.85;
+        transition: transform 0.14s ease, opacity 0.14s ease, background 0.14s ease;
+      }
+      .float-skip span {
+        position: absolute;
+        font-size: 9px;
+        font-weight: 800;
+        margin-top: 2px;
+      }
+      .float-skip:hover {
+        opacity: 1;
+        background: rgba(15, 15, 15, 0.82);
+        transform: scale(1.08);
+      }
+      .yt-big-replay {
+        width: 64px;
+        height: 64px;
+        border-radius: 50%;
+        border: none;
+        background: rgba(15, 15, 15, 0.78);
+        color: #fff;
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        transition: transform 0.12s ease, background 0.12s ease;
+      }
+      .yt-big-replay:hover {
+        background: #ff0033;
+        transform: scale(1.06);
+      }
+      .yt-big-play {
         width: 68px;
         height: 48px;
         border: none;
         background: none;
         padding: 0;
         cursor: pointer;
-        opacity: 0.9;
+        opacity: 0.92;
         transition: transform 0.12s ease, opacity 0.12s ease;
       }
       .yt-big-play:hover {
@@ -694,24 +1063,37 @@ type SettingsView = 'main' | 'speed' | 'quality';
         position: absolute;
         inset: 0;
         margin: auto;
-        width: 56px;
-        height: 56px;
+        width: 60px;
+        height: 60px;
         border-radius: 50%;
-        background: rgba(0, 0, 0, 0.58);
+        background: rgba(0, 0, 0, 0.62);
         color: #fff;
-        display: grid;
-        place-items: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 2px;
         pointer-events: none;
-        animation: yt-bezel 0.45s ease-out forwards;
+        z-index: 6;
+        animation: yt-bezel 0.52s ease-out forwards;
+      }
+      .center-flash.with-label {
+        width: 72px;
+        height: 72px;
+      }
+      .center-flash-label {
+        font-size: 11px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
       }
       @keyframes yt-bezel {
         0% {
-          opacity: 0.95;
-          transform: scale(0.85);
+          opacity: 0.96;
+          transform: scale(0.84);
         }
         100% {
           opacity: 0;
-          transform: scale(1.35);
+          transform: scale(1.32);
         }
       }
 
@@ -725,10 +1107,10 @@ type SettingsView = 'main' | 'speed' | 'quality';
         align-items: center;
         justify-content: center;
         gap: 6px;
-        background: radial-gradient(circle, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.08) 65%, transparent 72%);
+        background: radial-gradient(circle, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.08) 65%, transparent 72%);
         color: #fff;
         pointer-events: none;
-        z-index: 2;
+        z-index: 3;
       }
       .seek-ripple.left {
         left: 0;
@@ -741,13 +1123,35 @@ type SettingsView = 'main' | 'speed' | 'quality';
         border-bottom-left-radius: 50% 100%;
       }
       .seek-chevrons {
-        font-size: 22px;
-        font-weight: 800;
-        letter-spacing: 2px;
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+      }
+      .seek-chevrons .chev {
+        opacity: 0.28;
+        animation: yt-chevron 0.6s ease-in-out infinite;
+      }
+      .seek-chevrons .c2 {
+        animation-delay: 0.12s;
+      }
+      .seek-chevrons .c3 {
+        animation-delay: 0.24s;
+      }
+      @keyframes yt-chevron {
+        0%,
+        100% {
+          opacity: 0.28;
+          transform: scale(0.92);
+        }
+        45% {
+          opacity: 1;
+          transform: scale(1.08);
+        }
       }
       .seek-label {
         font-size: 12px;
-        font-weight: 600;
+        font-weight: 700;
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
       }
 
       .top-pill {
@@ -839,7 +1243,7 @@ type SettingsView = 'main' | 'speed' | 'quality';
       /* ---- resume notice ---- */
       .resume-note {
         position: absolute;
-        top: 10px;
+        top: 48px;
         left: 10px;
         right: 10px;
         display: flex;
@@ -851,7 +1255,7 @@ type SettingsView = 'main' | 'speed' | 'quality';
         background: rgba(15, 15, 15, 0.9);
         border: 1px solid #334155;
         font-size: 13px;
-        z-index: 2;
+        z-index: 4;
       }
       .resume-main {
         font-weight: 600;
@@ -1041,7 +1445,7 @@ type SettingsView = 'main' | 'speed' | 'quality';
         pointer-events: none;
       }
       .played {
-        background: #ff0033;
+        background: linear-gradient(90deg, #ff0033 0%, #ff0033 calc(100% - 28px), #ff2791 100%);
         left: 0;
       }
       .chapter-divider {
@@ -1142,6 +1546,41 @@ type SettingsView = 'main' | 'speed' | 'quality';
       .icon:hover {
         opacity: 1;
         background: rgba(255, 255, 255, 0.14);
+      }
+      /* YouTube floating hover tooltip pills above bottom-bar & top-bar icons */
+      [data-tip]:not([data-tip='']):hover::before,
+      [data-tip]:not([data-tip='']):focus-visible::before {
+        content: attr(data-tip);
+        position: absolute;
+        bottom: calc(100% + 10px);
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 4px 8px;
+        border-radius: 4px;
+        background: rgba(20, 20, 20, 0.92);
+        color: #fff;
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
+        pointer-events: none;
+        z-index: 15;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+      }
+      .top-fab[data-tip]:not([data-tip='']):hover::before,
+      .top-fab[data-tip]:not([data-tip='']):focus-visible::before {
+        bottom: auto;
+        top: calc(100% + 8px);
+      }
+      .tip-left[data-tip]:not([data-tip='']):hover::before,
+      .tip-left[data-tip]:not([data-tip='']):focus-visible::before {
+        left: 0;
+        transform: none;
+      }
+      .tip-right[data-tip]:not([data-tip='']):hover::before,
+      .tip-right[data-tip]:not([data-tip='']):focus-visible::before {
+        left: auto;
+        right: 0;
+        transform: none;
       }
       .icon.on {
         color: #3ea6ff;
@@ -1337,6 +1776,72 @@ type SettingsView = 'main' | 'speed' | 'quality';
         font-size: 11px;
         font-weight: 400;
       }
+      .yt-custom-speed {
+        padding: 6px 14px 10px;
+        border-bottom: 1px solid #ffffff1a;
+        margin-bottom: 4px;
+      }
+      .yt-custom-head {
+        display: flex;
+        justify-content: space-between;
+        font-size: 12px;
+        color: #ddd;
+        margin-bottom: 4px;
+      }
+      .yt-custom-speed input[type='range'] {
+        width: 100%;
+        accent-color: #ff0033;
+        cursor: pointer;
+      }
+
+      /* Keyboard shortcuts modal */
+      .kb-modal {
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: min(460px, calc(100% - 24px));
+        height: fit-content;
+        max-height: calc(100% - 32px);
+        overflow-y: auto;
+        background: rgba(18, 18, 18, 0.95);
+        border: 1px solid #ffffff22;
+        border-radius: 10px;
+        padding: 12px 14px;
+        color: #f1f1f1;
+        font-size: 12px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
+        z-index: 14;
+      }
+      .kb-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      .kb-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px 14px;
+      }
+      .kb-grid > div {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .kb-grid span {
+        color: #bbb;
+      }
+      .kb-grid kbd {
+        background: rgba(255, 255, 255, 0.14);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        border-radius: 4px;
+        padding: 1px 5px;
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        color: #fff;
+      }
 
       .shortcuts {
         margin: 8px 0 0;
@@ -1381,16 +1886,15 @@ type SettingsView = 'main' | 'speed' | 'quality';
       }
 
       @media (pointer: coarse) {
-        .controls-hidden .controls {
-          opacity: 1;
-          pointer-events: auto;
-        }
         .controls-hidden video {
           cursor: auto;
         }
         .buttons {
           overflow-x: auto;
           scrollbar-width: thin;
+        }
+        [data-tip]:hover::before {
+          display: none;
         }
       }
     `,
@@ -1445,12 +1949,16 @@ export class VideoPlayerComponent implements OnDestroy {
   readonly isScrubbing = signal(false);
   readonly bufferedRanges = signal<{ start: number; width: number }[]>([]);
 
-  // ---- YouTube feedback overlays (ripples, center flash, hold-to-2x, context menu) ----
+  // ---- YouTube feedback overlays (ripples, center flash, hold-to-2x, lock, shortcuts) ----
   readonly seekFeedback = signal<{ side: 'left' | 'right'; seconds: number } | null>(null);
-  readonly centerFlash = signal<'play' | 'pause' | null>(null);
+  readonly centerFlash = signal<CenterBezel | null>(null);
   readonly holdSpeedActive = signal(false);
   readonly bezelToast = signal<string | null>(null);
   readonly contextMenu = signal<{ x: number; y: number } | null>(null);
+  readonly hasEnded = signal(false);
+  readonly fineScrubbing = signal(false);
+  readonly shortcutsOpen = signal(false);
+  readonly screenLocked = signal(false);
 
   /** Visual playhead time: tracks scrubTime smoothly during drag, otherwise element currentTime. */
   readonly displayTime = computed(() => this.scrubTime() ?? this.currentTime());
@@ -1477,7 +1985,17 @@ export class VideoPlayerComponent implements OnDestroy {
   });
 
   /** Clamped hover thumbnail center so preview never overflows off the left/right edges. */
-  readonly previewLeftPercent = computed(() => Math.min(88, Math.max(12, this.hoverPercent())));
+  readonly previewLeftPercent = computed(() => {
+    const hp = this.hoverPercent();
+    let trackWidth = 0;
+    try {
+      trackWidth = this.scrubRef().nativeElement.clientWidth || 0;
+    } catch {
+      trackWidth = 0;
+    }
+    const padPct = trackWidth > 0 ? Math.min(44, (92 / trackWidth) * 100) : 12;
+    return Math.min(100 - padPct, Math.max(padPct, hp));
+  });
 
   readonly qualityOptions = computed<QualityOption[]>(() => {
     const levels = this.levels();
@@ -1637,13 +2155,36 @@ export class VideoPlayerComponent implements OnDestroy {
     const next = !this.captionsOn();
     this.captionsOn.set(next);
     this.prefs.save({ captions: next });
-    this.flashBezel(next ? 'CC On' : 'CC Off');
+    this.triggerCenterFlash('cc', next ? 'CC On' : 'CC Off');
   }
 
   toggleLoop(): void {
     const next = !this.loopEnabled();
     this.loopEnabled.set(next);
-    this.flashBezel(next ? 'Loop On' : 'Loop Off');
+    this.triggerCenterFlash('loop', next ? 'Loop On' : 'Loop Off');
+  }
+
+  toggleScreenLock(): void {
+    const next = !this.screenLocked();
+    this.screenLocked.set(next);
+    if (next) {
+      this.settingsOpen.set(false);
+      this.chaptersOpen.set(false);
+      this.shortcutsOpen.set(false);
+      this.closeContextMenu();
+    } else {
+      this.wakeControls();
+    }
+  }
+
+  toggleShortcuts(): void {
+    const next = !this.shortcutsOpen();
+    this.shortcutsOpen.set(next);
+    if (next) {
+      this.settingsOpen.set(false);
+      this.chaptersOpen.set(false);
+      this.closeContextMenu();
+    }
   }
 
   jumpToChapter(startSeconds: number): void {
@@ -1664,6 +2205,7 @@ export class VideoPlayerComponent implements OnDestroy {
   private clickTimer: ReturnType<typeof setTimeout> | null = null;
   private holdTimer: ReturnType<typeof setTimeout> | null = null;
   private holdDidActivate = false;
+  private dismissedPopover = false;
   private lastTapTime = 0;
   private lastTapSide: 'left' | 'center' | 'right' = 'center';
   private rafHandle = 0;
@@ -1726,6 +2268,10 @@ export class VideoPlayerComponent implements OnDestroy {
     this.settingsView.set('main');
     this.contextMenu.set(null);
     this.controlsVisible.set(true);
+    this.hasEnded.set(false);
+    this.fineScrubbing.set(false);
+    this.shortcutsOpen.set(false);
+    this.screenLocked.set(false);
     this.resumedFrom.set(null);
     this.resumeLocation.set(null);
     this.sinceLastSave = 0;
@@ -1868,6 +2414,7 @@ export class VideoPlayerComponent implements OnDestroy {
 
   private bindMediaEvents(element: HTMLVideoElement): void {
     element.addEventListener('play', () => {
+      this.hasEnded.set(false);
       this.playing.set(true);
       this.scheduleHide();
     });
@@ -1878,6 +2425,7 @@ export class VideoPlayerComponent implements OnDestroy {
     });
     element.addEventListener('ended', () => {
       this.playing.set(false);
+      this.hasEnded.set(true);
       this.controlsVisible.set(true);
       this.clearResumePoint();
       this.resumedFrom.set(null);
@@ -1892,6 +2440,7 @@ export class VideoPlayerComponent implements OnDestroy {
       }
 
       if (this.loopEnabled()) {
+        this.hasEnded.set(false);
         this.seekTo(0);
         void element.play().catch(() => undefined);
         return;
@@ -2039,6 +2588,10 @@ export class VideoPlayerComponent implements OnDestroy {
 
   togglePlay(withFlash = true): void {
     const element = this.mediaRef().nativeElement;
+    if (this.hasEnded()) {
+      this.replay();
+      return;
+    }
     if (element.paused) {
       void element.play().catch(() => undefined);
       if (withFlash) this.triggerCenterFlash('play');
@@ -2046,6 +2599,13 @@ export class VideoPlayerComponent implements OnDestroy {
       element.pause();
       if (withFlash) this.triggerCenterFlash('pause');
     }
+  }
+
+  replay(): void {
+    this.hasEnded.set(false);
+    this.seekTo(0);
+    void this.mediaRef().nativeElement.play().catch(() => undefined);
+    this.triggerCenterFlash('replay');
   }
 
   skip(seconds: number, showRipple = false): void {
@@ -2066,8 +2626,34 @@ export class VideoPlayerComponent implements OnDestroy {
     const element = this.mediaRef().nativeElement;
     const total = element.duration || this.duration();
     const target = Math.min(Math.max(0, seconds), total || 0);
+    if (total > 0 && target < total) this.hasEnded.set(false);
     element.currentTime = target;
     this.currentTime.set(target);
+  }
+
+  /** Jump to previous or next chapter (`Ctrl+ArrowLeft` / `Ctrl+ArrowRight`), matching YouTube. */
+  stepChapter(direction: -1 | 1): boolean {
+    const spans = this.chapterSpans();
+    if (!spans.length) return false;
+    const at = this.displayTime();
+    let idx = 0;
+    for (let i = spans.length - 1; i >= 0; i--) {
+      if (at >= spans[i].startSeconds) {
+        idx = i;
+        break;
+      }
+    }
+    if (direction === 1) {
+      const next = spans[Math.min(spans.length - 1, idx + 1)];
+      this.seekTo(next.startSeconds);
+      this.flashBezel(next.title);
+      return true;
+    }
+    const current = spans[idx];
+    const target = at - current.startSeconds > 3 || idx === 0 ? current : spans[idx - 1];
+    this.seekTo(target.startSeconds);
+    this.flashBezel(target.title);
+    return true;
   }
 
   setVolume(event: Event): void {
@@ -2082,7 +2668,12 @@ export class VideoPlayerComponent implements OnDestroy {
     const element = this.mediaRef().nativeElement;
     element.muted = !element.muted;
     this.prefs.save({ muted: element.muted });
-    this.flashBezel(element.muted ? 'Muted' : `${Math.round(element.volume * 100)}%`);
+    const icon: BezelIcon = element.muted || element.volume === 0
+      ? 'vol-mute'
+      : element.volume < 0.5
+        ? 'vol-low'
+        : 'vol-high';
+    this.triggerCenterFlash(icon, element.muted ? 'Muted' : `${Math.round(element.volume * 100)}%`);
   }
 
   setSpeed(rate: number): void {
@@ -2093,13 +2684,20 @@ export class VideoPlayerComponent implements OnDestroy {
     this.settingsView.set('main');
   }
 
+  setCustomSpeed(event: Event): void {
+    const rate = Number((event.target as HTMLInputElement).value);
+    this.mediaRef().nativeElement.playbackRate = rate;
+    this.speed.set(rate);
+    this.prefs.save({ speed: rate });
+  }
+
   private stepSpeed(delta: number): void {
     const idx = this.SPEEDS.indexOf(this.speed());
     const current = idx >= 0 ? idx : this.SPEEDS.indexOf(1);
     const nextIdx = Math.min(this.SPEEDS.length - 1, Math.max(0, current + delta));
     const nextRate = this.SPEEDS[nextIdx];
     this.setSpeed(nextRate);
-    this.flashBezel(nextRate === 1 ? 'Normal' : `${nextRate}×`);
+    this.triggerCenterFlash('speed', nextRate === 1 ? 'Normal' : `${nextRate}×`);
   }
 
   setLevel(levelIndex: number): void {
@@ -2152,10 +2750,15 @@ export class VideoPlayerComponent implements OnDestroy {
   onVideoPointerDown(event: PointerEvent): void {
     if (event.button !== 0) return;
     this.closeContextMenu();
-    if (this.settingsOpen()) {
+    this.dismissedPopover = false;
+    if (this.settingsOpen() || this.chaptersOpen() || this.shortcutsOpen()) {
       this.settingsOpen.set(false);
+      this.chaptersOpen.set(false);
+      this.shortcutsOpen.set(false);
+      this.dismissedPopover = true;
       return;
     }
+    if (this.screenLocked()) return;
 
     this.holdDidActivate = false;
     if (this.holdTimer) clearTimeout(this.holdTimer);
@@ -2171,6 +2774,14 @@ export class VideoPlayerComponent implements OnDestroy {
 
   onVideoPointerUp(event: PointerEvent): void {
     if (event.button !== 0) return;
+    if (this.dismissedPopover) {
+      this.dismissedPopover = false;
+      return;
+    }
+    if (this.screenLocked()) {
+      this.wakeControls();
+      return;
+    }
     const wasHolding = this.holdDidActivate;
     this.cancelHoldSpeed();
     if (wasHolding) return;
@@ -2253,11 +2864,11 @@ export class VideoPlayerComponent implements OnDestroy {
     this.flashBezel(atCurrentTime ? `Copied link at ${timecode(t)}` : 'Copied video link');
   }
 
-  private triggerCenterFlash(kind: 'play' | 'pause'): void {
+  private triggerCenterFlash(kind: BezelIcon, label?: string): void {
     this.centerFlash.set(null);
-    queueMicrotask(() => this.centerFlash.set(kind));
+    queueMicrotask(() => this.centerFlash.set({ kind, label }));
     if (this.flashTimer) clearTimeout(this.flashTimer);
-    this.flashTimer = setTimeout(() => this.centerFlash.set(null), 460);
+    this.flashTimer = setTimeout(() => this.centerFlash.set(null), 500);
   }
 
   private flashBezel(text: string): void {
@@ -2269,42 +2880,71 @@ export class VideoPlayerComponent implements OnDestroy {
   // ---- deferred scrubbing (no segment requests on pointermove!) ----
 
   startScrub(event: PointerEvent): void {
+    if (this.screenLocked()) return;
     const track = this.scrubRef().nativeElement;
     track.setPointerCapture?.(event.pointerId);
     this.scrubbing = true;
     this.isScrubbing.set(true);
+    this.fineScrubbing.set(false);
     this.wasPlayingBeforeScrub = this.playing();
     if (this.wasPlayingBeforeScrub) this.mediaRef().nativeElement.pause();
 
-    const initial = this.timeAt(event);
-    this.hoverTime.set(initial);
-    this.scrubTime.set(initial);
+    const originY = event.clientY ?? 0;
+    let anchorX = event.clientX ?? 0;
+    let anchorTime = this.timeAt(event);
+    let currentPreview = anchorTime;
+    let wasFine = false;
+
+    this.hoverTime.set(anchorTime);
+    this.scrubTime.set(anchorTime);
+
+    const computeAt = (e: PointerEvent): number => {
+      const y = e.clientY ?? originY;
+      const fine = originY - y > 36;
+      if (fine !== wasFine) {
+        wasFine = fine;
+        this.fineScrubbing.set(fine);
+        anchorX = e.clientX ?? anchorX;
+        anchorTime = currentPreview;
+      }
+      if (!fine) {
+        currentPreview = this.timeAt(e);
+        return currentPreview;
+      }
+      const rect = track.getBoundingClientRect();
+      const total = this.duration() || 0;
+      const x = e.clientX ?? anchorX;
+      const deltaRatio = rect.width ? (x - anchorX) / rect.width : 0;
+      currentPreview = Math.min(total, Math.max(0, anchorTime + deltaRatio * total * 0.25));
+      return currentPreview;
+    };
 
     const move = (e: PointerEvent) => {
-      const at = this.timeAt(e);
+      const at = computeAt(e);
       this.hoverTime.set(at);
       this.scrubTime.set(at);
     };
     const cleanup = (e: PointerEvent, commit: boolean) => {
-      const finalAt = this.timeAt(e);
+      const finalAt = computeAt(e);
       this.scrubbing = false;
       this.isScrubbing.set(false);
+      this.fineScrubbing.set(false);
       this.scrubTime.set(null);
       if (commit) {
         this.seekTo(finalAt);
       }
       track.releasePointerCapture?.(e.pointerId);
-      track.removeEventListener('pointermove', move);
-      track.removeEventListener('pointerup', onUp);
-      track.removeEventListener('pointercancel', onCancel);
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', onUp);
+      document.removeEventListener('pointercancel', onCancel);
       if (this.wasPlayingBeforeScrub) void this.mediaRef().nativeElement.play().catch(() => undefined);
     };
     const onUp = (e: PointerEvent) => cleanup(e, true);
     const onCancel = (e: PointerEvent) => cleanup(e, false);
 
-    track.addEventListener('pointermove', move);
-    track.addEventListener('pointerup', onUp);
-    track.addEventListener('pointercancel', onCancel);
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', onUp);
+    document.addEventListener('pointercancel', onCancel);
   }
 
   onScrubHover(event: PointerEvent): void {
@@ -2346,6 +2986,8 @@ export class VideoPlayerComponent implements OnDestroy {
     const target = event.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
 
+    if (this.screenLocked() && event.key !== 'Escape') return;
+
     const element = this.mediaRef().nativeElement;
     let handled = true;
 
@@ -2356,10 +2998,18 @@ export class VideoPlayerComponent implements OnDestroy {
         this.togglePlay();
         break;
       case 'ArrowRight':
-        this.skip(5, true);
+        if (event.ctrlKey || event.metaKey) {
+          handled = this.stepChapter(1);
+        } else {
+          this.skip(5, true);
+        }
         break;
       case 'ArrowLeft':
-        this.skip(-5, true);
+        if (event.ctrlKey || event.metaKey) {
+          handled = this.stepChapter(-1);
+        } else {
+          this.skip(-5, true);
+        }
         break;
       case 'l':
       case 'L':
@@ -2374,14 +3024,18 @@ export class VideoPlayerComponent implements OnDestroy {
         element.volume = nextVol;
         element.muted = false;
         this.prefs.save({ volume: nextVol, muted: false });
-        this.flashBezel(`${Math.round(nextVol * 100)}%`);
+        this.triggerCenterFlash(nextVol < 0.5 ? 'vol-low' : 'vol-high', `${Math.round(nextVol * 100)}%`);
         break;
       }
       case 'ArrowDown': {
         const nextVol = Math.max(0, +(element.volume - 0.05).toFixed(2));
         element.volume = nextVol;
+        element.muted = nextVol === 0;
         this.prefs.save({ volume: nextVol, muted: element.muted });
-        this.flashBezel(`${Math.round(nextVol * 100)}%`);
+        this.triggerCenterFlash(
+          element.muted ? 'vol-mute' : nextVol < 0.5 ? 'vol-low' : 'vol-high',
+          element.muted ? 'Muted' : `${Math.round(nextVol * 100)}%`,
+        );
         break;
       }
       case 'm':
@@ -2422,10 +3076,17 @@ export class VideoPlayerComponent implements OnDestroy {
         this.stepSpeed(-1);
         break;
       case ',':
+        if (!element.paused) element.pause();
         this.skip(-1 / (this.card().video.frameRate || 25));
+        this.triggerCenterFlash('frame-back', '-1 frame');
         break;
       case '.':
+        if (!element.paused) element.pause();
         this.skip(1 / (this.card().video.frameRate || 25));
+        this.triggerCenterFlash('frame-fwd', '+1 frame');
+        break;
+      case '?':
+        this.toggleShortcuts();
         break;
       case 'Home':
         this.seekTo(0);
@@ -2434,9 +3095,11 @@ export class VideoPlayerComponent implements OnDestroy {
         this.seekTo(this.duration() || 0);
         break;
       case 'Escape':
+        if (this.screenLocked()) this.screenLocked.set(false);
         this.settingsOpen.set(false);
         this.closeContextMenu();
         this.chaptersOpen.set(false);
+        this.shortcutsOpen.set(false);
         handled = false;
         break;
       default:

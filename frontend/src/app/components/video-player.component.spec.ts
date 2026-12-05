@@ -257,4 +257,69 @@ describe('VideoPlayerComponent (YouTube UI & Seeking)', () => {
     component.toggleLoop();
     expect(component.loopEnabled()).toBe(true);
   });
+
+  it('supports YouTube fine scrubbing when dragging pointer upward without mutating currentTime early', () => {
+    const scrubEl = fixture.nativeElement.querySelector('.scrub') as HTMLElement;
+    const videoEl = fixture.nativeElement.querySelector('video') as HTMLVideoElement;
+    vi.spyOn(scrubEl, 'getBoundingClientRect').mockReturnValue({
+      left: 0, width: 1000, top: 200, right: 1000, bottom: 220, height: 20, x: 0, y: 200, toJSON: () => ({}),
+    });
+    videoEl.currentTime = 50;
+    component.currentTime.set(50);
+
+    const makePointer = (type: string, clientX: number, clientY: number) =>
+      Object.assign(new Event(type, { bubbles: true }), {
+        pointerId: 1, clientX, clientY, button: 0,
+      }) as unknown as PointerEvent;
+
+    component.startScrub(makePointer('pointerdown', 400, 210));
+    expect(component.scrubTime()).toBe(400);
+    expect(component.fineScrubbing()).toBe(false);
+
+    // Pull pointer 60px upward -> enters fine-scrubbing (0.25x sensitivity from anchor)
+    document.dispatchEvent(makePointer('pointermove', 400, 150));
+    expect(component.fineScrubbing()).toBe(true);
+
+    // Drag +200px horizontally while in fine mode -> +50s (200/1000 * 1000 * 0.25) instead of +200s
+    document.dispatchEvent(makePointer('pointermove', 600, 150));
+    expect(component.scrubTime()).toBe(450);
+    expect(videoEl.currentTime).toBe(50);
+
+    // Release commits the exact fine-scrubbed timestamp
+    document.dispatchEvent(makePointer('pointerup', 600, 150));
+    expect(component.scrubTime()).toBeNull();
+    expect(component.fineScrubbing()).toBe(false);
+    expect(videoEl.currentTime).toBe(450);
+  });
+
+  it('supports chapter jumping, screen lock, shortcuts modal, and floating replay state', () => {
+    const videoEl = fixture.nativeElement.querySelector('video') as HTMLVideoElement;
+    videoEl.currentTime = 10;
+    component.currentTime.set(10);
+
+    // Ctrl + ArrowRight jumps to next chapter (Dividend Vote at 500s)
+    component.onKeydown(new KeyboardEvent('keydown', { key: 'ArrowRight', ctrlKey: true }));
+    expect(videoEl.currentTime).toBe(500);
+    expect(component.bezelToast()).toBe('Dividend Vote');
+
+    // Ctrl + ArrowLeft at 502s (<= 3s into chapter) goes back to Opening Remarks (0s)
+    videoEl.currentTime = 502;
+    component.currentTime.set(502);
+    component.onKeydown(new KeyboardEvent('keydown', { key: 'ArrowLeft', ctrlKey: true }));
+    expect(videoEl.currentTime).toBe(0);
+
+    // '?' opens keyboard shortcuts modal; Escape closes it
+    component.onKeydown(new KeyboardEvent('keydown', { key: '?' }));
+    expect(component.shortcutsOpen()).toBe(true);
+    component.onKeydown(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(component.shortcutsOpen()).toBe(false);
+
+    // Screen lock suppresses seek shortcuts until unlocked
+    component.toggleScreenLock();
+    expect(component.screenLocked()).toBe(true);
+    component.onKeydown(new KeyboardEvent('keydown', { key: 'l' }));
+    expect(videoEl.currentTime).toBe(0);
+    component.toggleScreenLock();
+    expect(component.screenLocked()).toBe(false);
+  });
 });
