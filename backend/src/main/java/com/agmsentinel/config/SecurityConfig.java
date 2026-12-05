@@ -54,8 +54,10 @@ public class SecurityConfig {
                 .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                 // CORS preflight requests do not carry the bearer token used by the actual call.
                 .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                // Enrollment needs a full access token (more specific → declared first).
-                .requestMatchers("/api/auth/enroll/**").hasAnyRole("MODERATOR", "ADMIN")
+                // Enrollment needs a full access token for a registered account (more specific → declared first).
+                // Security settings are open to SHAREHOLDER, MODERATOR, and ADMIN; anonymous ATTENDEE
+                // passes remain excluded because they have no AppUser row.
+                .requestMatchers("/api/auth/enroll/**").hasAnyRole("SHAREHOLDER", "MODERATOR", "ADMIN")
                 // Renewing a session requires a live one. Declared ahead of the public
                 // /api/auth/** rule so a missing or lapsed token is answered with 401 here —
                 // an expired session that could still renew itself would not be a timeout.

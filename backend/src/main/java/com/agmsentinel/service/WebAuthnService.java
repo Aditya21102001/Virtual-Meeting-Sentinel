@@ -1,10 +1,13 @@
 package com.agmsentinel.service;
 
+import com.agmsentinel.dto.AuthDtos.WebAuthnPasswordlessStartResponse;
 import com.agmsentinel.model.AppUser;
 import com.agmsentinel.repository.AppUserRepository;
 import com.agmsentinel.repository.WebAuthnCredentialRepository;
 import com.agmsentinel.model.WebAuthnCredential;
 import com.agmsentinel.security.JpaCredentialRepository;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yubico.webauthn.*;
 import com.yubico.webauthn.data.*;
 import com.yubico.webauthn.exception.AssertionFailedException;
@@ -17,9 +20,13 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -54,11 +61,17 @@ public class WebAuthnService {
     private final String rpName;
     private final Set<String> origins;
 
+    private static final Duration PASSWORDLESS_CHALLENGE_TTL = Duration.ofMinutes(5);
+
     private RelyingParty rp;
+    private final ObjectMapper json = new ObjectMapper();
+
+    private record PendingAssertion(AssertionRequest request, Instant expiresAt) { }
 
     // Pending ceremonies keyed by username (single-instance free tier → in-memory is fine).
     private final Map<String, PublicKeyCredentialCreationOptions> pendingReg = new ConcurrentHashMap<>();
     private final Map<String, AssertionRequest> pendingAssert = new ConcurrentHashMap<>();
+    private final Map<String, PendingAssertion> pendingPasswordless = new ConcurrentHashMap<>();
 
     public WebAuthnService(AppUserRepository users, WebAuthnCredentialRepository creds,
                            JpaCredentialRepository credentialRepository,
@@ -100,6 +113,7 @@ public class WebAuthnService {
                 StartRegistrationOptions.builder()
                         .user(identity)
                         .authenticatorSelection(AuthenticatorSelectionCriteria.builder()
+                                .residentKey(ResidentKeyRequirement.PREFERRED)
                                 .userVerification(UserVerificationRequirement.PREFERRED)
                                 .build())
                         .build());
@@ -179,6 +193,94 @@ public class WebAuthnService {
             log.warn("Passkey assertion failed for {}: {}", username, e.getMessage());
             return false;
         }
+    }
+
+    // ---- passwordless assertion (1-tap fingerprint / discoverable passkey) ---
+
+    /**
+     * Begin a passwordless fingerprint/passkey login ceremony.
+     *
+     * <p>When {@code identifier} is blank, an unscoped discoverable-credential challenge is issued
+     * so the device's biometric prompt (Windows Hello, Touch ID, Android fingerprint) lists all
+     * passkeys registered for this site. When a username or email is supplied and has enrolled
+     * credentials, the challenge narrows {@code allowCredentials} to that account so non-resident
+     * keys work too — falling back to discoverable if unknown so account existence is not leaked.
+     */
+    public WebAuthnPasswordlessStartResponse startPasswordlessAssertion(String identifier) {
+        purgeExpiredPasswordless();
+        StartAssertionOptions.StartAssertionOptionsBuilder opts = StartAssertionOptions.builder()
+                .userVerification(UserVerificationRequirement.REQUIRED);
+
+        findForIdentifier(identifier)
+                .filter(this::hasCredentials)
+                .ifPresent(user -> opts.username(user.getUsername()));
+
+        AssertionRequest request = rp.startAssertion(opts.build());
+        String challengeId = UUID.randomUUID().toString();
+        pendingPasswordless.put(challengeId,
+                new PendingAssertion(request, Instant.now().plus(PASSWORDLESS_CHALLENGE_TTL)));
+        try {
+            JsonNode optionsNode = json.readTree(request.toCredentialsGetJson());
+            return new WebAuthnPasswordlessStartResponse(challengeId, optionsNode);
+        } catch (Exception e) {
+            pendingPasswordless.remove(challengeId);
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "WebAuthn start failed.");
+        }
+    }
+
+    /**
+     * Verify a passwordless fingerprint/passkey assertion and return the authenticated account.
+     */
+    public AppUser finishPasswordlessAssertion(String challengeId, String credentialJson) {
+        if (challengeId == null || challengeId.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Missing passkey challenge.");
+        }
+        PendingAssertion pending = pendingPasswordless.remove(challengeId);
+        if (pending == null || pending.expiresAt().isBefore(Instant.now())) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
+                    "Passkey login session expired — try again.");
+        }
+        try {
+            PublicKeyCredential<AuthenticatorAssertionResponse, ClientAssertionExtensionOutputs> pkc =
+                    PublicKeyCredential.parseAssertionResponseJson(credentialJson);
+            AssertionResult result = rp.finishAssertion(FinishAssertionOptions.builder()
+                    .request(pending.request())
+                    .response(pkc)
+                    .build());
+            if (!result.isSuccess()) {
+                log.warn("Passwordless passkey assertion rejected — the signature did not verify.");
+                throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Passkey verification failed.");
+            }
+            creds.findByCredentialId(result.getCredential().getCredentialId().getBase64Url())
+                    .ifPresent(c -> { c.setSignCount(result.getSignatureCount()); creds.save(c); });
+
+            UUID userId = JpaCredentialRepository.handleToUuid(result.getCredential().getUserHandle());
+            AppUser user = users.findById(userId)
+                    .or(() -> users.findByUsername(result.getUsername()))
+                    .orElseThrow(() -> new ResponseStatusException(
+                            HttpStatus.UNAUTHORIZED, "Passkey account not found."));
+            log.info("Passwordless passkey login succeeded for {}.", user.getUsername());
+            return user;
+        } catch (ResponseStatusException e) {
+            throw e;
+        } catch (AssertionFailedException | java.io.IOException e) {
+            log.warn("Passwordless passkey assertion failed: {}", e.getMessage());
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Passkey verification failed.");
+        }
+    }
+
+    private Optional<AppUser> findForIdentifier(String identifier) {
+        if (identifier == null || identifier.isBlank()) return Optional.empty();
+        String cleaned = identifier.trim();
+        return users.findByUsername(cleaned)
+                .or(() -> cleaned.contains("@")
+                        ? users.findByEmail(Contacts.email(cleaned))
+                        : Optional.empty());
+    }
+
+    private void purgeExpiredPasswordless() {
+        Instant now = Instant.now();
+        pendingPasswordless.entrySet().removeIf(e -> e.getValue().expiresAt().isBefore(now));
     }
 
     private AppUser require(String username) {

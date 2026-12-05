@@ -491,6 +491,17 @@ public class AuthService {
         return new TokenResponse(jwt.issue(user.getUsername(), user.getRole(), user.allRoles()));
     }
 
+    // ---- WebAuthn passwordless login (fingerprint / discoverable passkey) ---
+
+    public WebAuthnPasswordlessStartResponse webAuthnPasswordlessStart(String username) {
+        return webAuthn.startPasswordlessAssertion(username);
+    }
+
+    public TokenResponse webAuthnPasswordlessFinish(String challengeId, String credentialJson) {
+        AppUser user = webAuthn.finishPasswordlessAssertion(challengeId, credentialJson);
+        return new TokenResponse(jwt.issue(user.getUsername(), user.getRole(), user.allRoles()));
+    }
+
     // ---- helpers ------------------------------------------------------------
 
     private List<String> enrolledMethods(AppUser user) {

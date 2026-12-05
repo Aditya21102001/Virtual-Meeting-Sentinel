@@ -181,4 +181,16 @@ public class AuthController {
     public TokenResponse webauthnLoginFinish(@Valid @RequestBody WebAuthnLoginFinish req) {
         return auth.webAuthnLoginFinish(req.mfaToken(), req.credential().toString());
     }
+
+    // ---- WebAuthn passwordless fingerprint / passkey login (public) --------
+    @PostMapping("/webauthn/login/start")
+    public WebAuthnPasswordlessStartResponse webauthnPasswordlessStart(
+            @RequestBody(required = false) WebAuthnPasswordlessStartRequest req) {
+        return auth.webAuthnPasswordlessStart(req == null ? null : req.username());
+    }
+
+    @PostMapping("/webauthn/login/finish")
+    public TokenResponse webauthnPasswordlessFinish(@Valid @RequestBody WebAuthnPasswordlessFinishRequest req) {
+        return auth.webAuthnPasswordlessFinish(req.challengeId(), req.credential().toString());
+    }
 }

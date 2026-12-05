@@ -496,6 +496,46 @@ export class AuthService {
     );
   }
 
+  /** True when the current browser exposes the WebAuthn PublicKeyCredential API. */
+  isPasskeySupported(): boolean {
+    return (
+      typeof window !== "undefined" &&
+      typeof window.PublicKeyCredential !== "undefined"
+    );
+  }
+
+  /**
+   * 1-step passwordless login via device fingerprint / Windows Hello / Touch ID / passkey:
+   * 1. request a short-lived assertion challenge (discoverable if username is omitted, or
+   *    scoped to the entered username/email so non-resident keys also work);
+   * 2. startAuthentication() prompts the local biometric sensor to sign the challenge;
+   * 3. verify the signature on the backend and exchange it for a full access token.
+   */
+  async loginWithPasskey(username?: string): Promise<string> {
+    const trimmed = username?.trim();
+    const start = await firstValueFrom(
+      this.http.post<{
+        challengeId: string;
+        options: {
+          publicKey: Parameters<typeof startAuthentication>[0]["optionsJSON"];
+        };
+      }>(
+        `${this.base}/api/auth/webauthn/login/start`,
+        trimmed ? { username: trimmed } : {},
+      ),
+    );
+    const asnResp = await startAuthentication({
+      optionsJSON: start.options.publicKey,
+    });
+    const res = await firstValueFrom(
+      this.http.post<{ token: string }>(
+        `${this.base}/api/auth/webauthn/login/finish`,
+        { challengeId: start.challengeId, credential: asnResp },
+      ),
+    );
+    return res.token;
+  }
+
   /**
    * Log in with a passkey (assertion ceremony), used as an MFA second factor:
    * 1. get an assertion challenge for the pending MFA session;

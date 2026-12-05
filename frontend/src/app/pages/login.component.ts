@@ -73,11 +73,17 @@ import { environment } from '../../environments/environment';
         <!-- alternative sign-in methods -->
         <div class="card">
           <p class="muted" style="margin-top:0">Or sign in with</p>
+          <button (click)="useFingerprintLogin()" [disabled]="busy()" style="width:100%;margin-bottom:6px">
+            👆 Sign in with fingerprint / passkey
+          </button>
+          <p class="hint" style="margin:0 0 10px">
+            Uses your device's fingerprint, Face ID, Windows Hello, or saved passkey (enroll on Security &amp; MFA after signing in once).
+          </p>
           @if (googleEnabled()) {
             <a [href]="googleUrl()"><button style="width:100%;margin-bottom:10px">🔵 Continue with Google</button></a>
           }
-          <button (click)="startOtp('email')" style="width:100%;margin-bottom:10px">✉️ Email one-time code</button>
-          <button (click)="startOtp('sms')" style="width:100%">📱 Mobile one-time code</button>
+          <button (click)="startOtp('email')" [disabled]="busy()" style="width:100%;margin-bottom:10px">✉️ Email one-time code</button>
+          <button (click)="startOtp('sms')" [disabled]="busy()" style="width:100%">📱 Mobile one-time code</button>
         </div>
       }
 
@@ -305,12 +311,44 @@ export class LoginComponent implements OnInit {
     });
   }
 
+  async useFingerprintLogin(): Promise<void> {
+    if (!this.auth.isPasskeySupported()) {
+      this.error.set('Fingerprint / passkey sign-in is not supported in this browser.');
+      return;
+    }
+    this.busy.set(true); this.error.set('');
+    try {
+      const token = await this.auth.loginWithPasskey(this.username());
+      this.auth.completeLogin(token); this.router.navigateByUrl(this.dest());
+    } catch (e) {
+      this.error.set(this.passkeyError(e));
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
   async usePasskey(): Promise<void> {
     this.busy.set(true); this.error.set('');
     try {
       const token = await this.auth.loginPasskey(this.mfaToken);
       this.auth.completeLogin(token); this.router.navigateByUrl(this.dest());
-    } catch { this.busy.set(false); this.error.set('Passkey login failed or cancelled.'); }
+    } catch (e) {
+      this.error.set(this.passkeyError(e));
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  private passkeyError(e: any): string {
+    const serverMsg = e?.error?.message || e?.error?.error;
+    if (serverMsg) return serverMsg;
+    if (e?.name === 'NotAllowedError') {
+      return 'Fingerprint / passkey sign-in was cancelled, or no passkey for this account was found on this device.';
+    }
+    if (e?.name === 'SecurityError') {
+      return 'Passkeys require HTTPS (or localhost) matching the configured domain.';
+    }
+    return 'Passkey login failed or was cancelled.';
   }
 
   // ---- OTP ----

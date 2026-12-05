@@ -126,9 +126,9 @@ import { NavigationHistoryService } from '../services/navigation-history.service
 
       <!-- Passkey -->
       <div class="card">
-        <div class="q">Passkey / biometric</div>
-        <p class="muted">Register this device's Windows Hello / Touch ID / fingerprint.</p>
-        <button (click)="addPasskey()" [disabled]="busy()">➕ Add passkey</button>
+        <div class="q">Fingerprint &amp; passkey login</div>
+        <p class="muted">Register this device's fingerprint, Windows Hello, Touch ID, or Face ID for 1-tap passwordless sign-in (and second-factor verification).</p>
+        <button (click)="addPasskey()" [disabled]="busy()">👆 Register fingerprint / passkey</button>
       </div>
 
       @if (msg()) { <p class="muted">{{ msg() }}</p> }
@@ -304,13 +304,28 @@ export class SecurityComponent implements OnInit {
   }
 
   async addPasskey(): Promise<void> {
+    if (!this.auth.isPasskeySupported()) {
+      this.msg.set('✗ Biometric / passkey registration is not supported in this browser.');
+      return;
+    }
     this.busy.set(true); this.msg.set('');
     try {
       await this.auth.enrollPasskey();
-      this.msg.set('✓ Passkey registered.');
+      this.msg.set('✓ Fingerprint / passkey registered. You can now sign in with one tap.');
       this.refresh();
-    } catch {
-      this.msg.set('✗ Passkey registration failed or was cancelled.');
+    } catch (e: any) {
+      const serverMsg = e?.error?.message || e?.error?.error;
+      if (serverMsg) {
+        this.msg.set('✗ ' + serverMsg);
+      } else if (e?.name === 'InvalidStateError') {
+        this.msg.set('✗ This device already has a passkey registered for your account.');
+      } else if (e?.name === 'NotAllowedError') {
+        this.msg.set('✗ Fingerprint / passkey registration was cancelled or timed out.');
+      } else if (e?.name === 'SecurityError') {
+        this.msg.set('✗ Passkey registration requires HTTPS or localhost.');
+      } else {
+        this.msg.set('✗ Passkey registration failed or was cancelled.');
+      }
     } finally {
       this.busy.set(false);
     }

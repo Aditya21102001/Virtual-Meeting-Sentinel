@@ -120,4 +120,25 @@ class AttendeeAccessTest {
                 .as("an upvote ranks a discussion topic and decides nothing — it stays open")
                 .isNotEqualTo(403);
     }
+
+    @Test
+    @DisplayName("anonymous attendees cannot enroll passkeys, while real members and public passkey login start work")
+    void passkeyEnrollmentAndLoginBoundariesHold() throws Exception {
+        assertThat(statusOf("/api/auth/enroll/status", attendeeToken()))
+                .as("anonymous attendees have no AppUser row and must not access enrollment")
+                .isEqualTo(403);
+        assertThat(statusOf("/api/auth/enroll/webauthn/start", attendeeToken()))
+                .isEqualTo(403);
+
+        assertThat(statusOf("/api/auth/enroll/status", shareholderToken()))
+                .as("shareholders are real members and can open Security & MFA")
+                .isNotEqualTo(403);
+
+        MvcResult start = mvc.perform(post("/api/auth/webauthn/login/start")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andReturn();
+        assertThat(start.getResponse().getStatus()).isEqualTo(200);
+        assertThat(start.getResponse().getContentAsString()).contains("challengeId");
+    }
 }

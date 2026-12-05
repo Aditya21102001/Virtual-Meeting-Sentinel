@@ -15,6 +15,12 @@ public final class AuthDtos {
     public record WebAuthnLoginStart(@NotBlank String mfaToken) { }
     /** Finish a passkey login. */
     public record WebAuthnLoginFinish(@NotBlank String mfaToken, @NotNull JsonNode credential) { }
+    /** Begin a passwordless fingerprint/passkey login (optional username/email for non-resident keys). */
+    public record WebAuthnPasswordlessStartRequest(String username) { }
+    /** Passwordless passkey assertion options + single-use challenge identifier. */
+    public record WebAuthnPasswordlessStartResponse(String challengeId, JsonNode options) { }
+    /** Complete a passwordless fingerprint/passkey login. */
+    public record WebAuthnPasswordlessFinishRequest(@NotBlank String challengeId, @NotNull JsonNode credential) { }
 
     // ---- attendee (anonymous, light) ----------------------------------------
     public record AttendeeRequest(@NotBlank String username) { }
