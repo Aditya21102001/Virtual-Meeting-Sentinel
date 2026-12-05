@@ -31,29 +31,28 @@ interface QualityOption {
   levelIndex: number;
   label: string;
   detail: string;
+  hd: boolean;
 }
 
+type SettingsView = 'main' | 'speed' | 'quality';
+
 /**
- * The video player: adaptive HLS playback with a full custom control surface.
+ * The video player: adaptive HLS playback with YouTube-style UI, deferred scrubbing,
+ * double-tap seek ripples, hold-to-2× speed, segmented chapters, and full keyboard shortcuts.
  *
  * <h2>Why hls.js and not just `<video src="…m3u8">`</h2>
  * Only Safari plays HLS natively. Everywhere else hls.js does the work in JavaScript: it reads the
  * master playlist, picks a rung from the measured bandwidth, fetches segments through
- * `fetch`/XHR, and feeds them to the browser through Media Source Extensions. That indirection is
- * also what gives us the things the native element can't offer — a manual quality menu, a live
- * bandwidth estimate, and the segment counter in the stats panel.
+ * `fetch`/XHR, and feeds them to the browser through Media Source Extensions.
  *
- * <h2>Why playback never downloads the whole file</h2>
- * hls.js keeps a bounded forward buffer (see `maxBufferLength`). It fetches the segment containing
- * the playhead plus roughly the next 30 s, and stops. Seeking clears the buffer and restarts from
- * the segment covering the target time, so jumping an hour into a recording costs one segment
- * request. When throughput drops it steps down a rung at the next segment boundary rather than
- * stalling — which is what "smooth, no buffering" actually means in practice.
+ * <h2>Deferred scrubbing (why dragging never floods the network)</h2>
+ * Dragging the progress bar updates `scrubTime` visually at 60 fps and only assigns
+ * `element.currentTime` once on `pointerup`, so scrubbing across an hour-long recording fetches
+ * only the final target segment instead of aborting/restarting segments on every pixel.
  *
  * <h2>Zoneless change detection</h2>
- * This app runs without zone.js, so native media events (`timeupdate`, `progress`, …) do not
- * trigger change detection on their own. Every piece of UI state is therefore a signal written
- * from the listener; the template reacts to the signal, not to the event.
+ * Every piece of UI state is a signal written from media/pointer listeners so Angular updates the
+ * DOM without zone.js.
  */
 @Component({
   selector: 'app-video-player',
@@ -65,11 +64,14 @@ interface QualityOption {
       [class.controls-hidden]="!controlsVisible()"
       [class.fullscreen]="isFullscreen()"
       [class.theater]="theater()"
+      [class.scrubbing]="isScrubbing()"
       tabindex="0"
       (keydown)="onKeydown($event)"
       (mousemove)="wakeControls()"
       (mouseleave)="onMouseLeave()"
       (touchstart)="wakeControls()"
+      (contextmenu)="onContextMenu($event)"
+      (click)="closeContextMenu()"
     >
       <video
         #media
@@ -77,13 +79,66 @@ interface QualityOption {
         [style.transform]="videoTransform()"
         playsinline
         preload="metadata"
-        (click)="togglePlay()"
-        (dblclick)="toggleFullscreen()"
+        (pointerdown)="onVideoPointerDown($event)"
+        (pointerup)="onVideoPointerUp($event)"
+        (pointercancel)="cancelHoldSpeed()"
+        (pointerleave)="cancelHoldSpeed()"
       ></video>
 
-      <!-- Centre overlay: play affordance + buffering spinner. -->
-      @if (!playing() && !fatalError()) {
-        <button class="overlay-play" type="button" (click)="togglePlay()" aria-label="Play">▶</button>
+      <!-- Double-tap / J-L / Arrow seek ripple overlays (left & right). -->
+      @if (seekFeedback(); as fb) {
+        <div
+          class="seek-ripple"
+          [class.left]="fb.side === 'left'"
+          [class.right]="fb.side === 'right'"
+          aria-hidden="true"
+        >
+          <div class="seek-chevrons">
+            @if (fb.side === 'left') {
+              <span>‹‹‹</span>
+            } @else {
+              <span>›››</span>
+            }
+          </div>
+          <span class="seek-label">{{ fb.seconds }} seconds</span>
+        </div>
+      }
+
+      <!-- Top-center hold-to-2x / keyboard feedback bezel (volume, mute, speed). -->
+      @if (holdSpeedActive()) {
+        <div class="top-pill" aria-live="polite">
+          <span>2× speed</span>
+          <span class="pill-arrows">››</span>
+        </div>
+      } @else if (bezelToast(); as toast) {
+        <div class="top-pill" aria-live="polite">{{ toast }}</div>
+      }
+
+      <!-- Center animated play/pause bezel flash, plus initial play affordance & buffering spinner. -->
+      @if (centerFlash(); as flash) {
+        <div class="center-flash" aria-hidden="true">
+          @if (flash === 'play') {
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor">
+              <path d="M8 5v14l11-7z" />
+            </svg>
+          } @else {
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor">
+              <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
+            </svg>
+          }
+        </div>
+      }
+
+      @if (!playing() && !fatalError() && !isScrubbing()) {
+        <button class="yt-big-play" type="button" (click)="togglePlay()" aria-label="Play">
+          <svg viewBox="0 0 68 48" width="68" height="48" aria-hidden="true">
+            <path
+              class="yt-big-play-bg"
+              d="M66.52 7.74c-.78-2.93-2.49-5.41-5.42-6.19C55.79.13 34 0 34 0S12.21.13 6.9 1.55c-2.93.78-4.63 3.26-5.42 6.19C.06 13.05 0 24 0 24s.06 10.95 1.48 16.26c.78 2.93 2.49 5.41 5.42 6.19C12.21 47.87 34 48 34 48s21.79-.13 27.1-1.55c2.93-.78 4.64-3.26 5.42-6.19C67.94 34.95 68 24 68 24s-.06-10.95-1.48-16.26z"
+            />
+            <path d="M45 24L27 14v20" fill="#fff" />
+          </svg>
+        </button>
       }
       @if (buffering() && playing()) {
         <div class="spinner" aria-label="Buffering"></div>
@@ -97,11 +152,7 @@ interface QualityOption {
         </div>
       }
 
-      <!--
-        Resume notice. Playback has already started at the right place by the time this renders —
-        it exists so the jump is explained rather than surprising, and so there is a way back.
-        The segment line arrives a moment later from the server's index lookup.
-      -->
+      <!-- Resume notice -->
       @if (resumedFrom() !== null) {
         <div class="resume-note">
           <span class="resume-main">Resumed from {{ timecode(resumedFrom()!) }}</span>
@@ -114,27 +165,21 @@ interface QualityOption {
           }
           <button class="resume-action" type="button" (click)="startOver()">Start over</button>
           <button class="icon" type="button" (click)="dismissResumeNotice()" aria-label="Dismiss">
-            ✕
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+              <path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+            </svg>
           </button>
         </div>
       }
 
-      <!--
-        Captions, drawn by us rather than by a <track>. A <track> would need
-        crossorigin="anonymous" on the <video> for a cross-origin URL, which also changes how the
-        media and poster are fetched — letting a secondary feature break playback.
-      -->
+      <!-- Captions -->
       @if (captionsOn() && activeCue(); as cue) {
         <div class="caption"><span>{{ cue.text }}</span></div>
       }
 
-      <!--
-        Chapter list. An overlay rather than a column beside the video: the player is embedded at
-        whatever width the page gives it, and a side panel would have to steal that width from the
-        picture on exactly the small screens where the picture matters most.
-      -->
+      <!-- Chapter drawer -->
       @if (chaptersOpen() && chapterSpans().length) {
-        <div class="chapters">
+        <div class="chapters" (click)="$event.stopPropagation()">
           <div class="chapters-head">
             <strong>Chapters</strong>
             <button
@@ -143,7 +188,9 @@ interface QualityOption {
               (click)="chaptersOpen.set(false)"
               aria-label="Close chapters"
             >
-              ✕
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                <path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+              </svg>
             </button>
           </div>
           <ol>
@@ -165,13 +212,15 @@ interface QualityOption {
         </div>
       }
 
-      <!-- Stats: makes the adaptive behaviour visible instead of implied. -->
+      <!-- Stats for nerds -->
       @if (statsOpen()) {
-        <div class="stats">
+        <div class="stats" (click)="$event.stopPropagation()">
           <div class="stats-head">
-            <strong>Stream</strong>
+            <strong>Stats for nerds</strong>
             <button class="icon" type="button" (click)="statsOpen.set(false)" aria-label="Close stats">
-              ✕
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                <path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+              </svg>
             </button>
           </div>
           <dl>
@@ -202,17 +251,54 @@ interface QualityOption {
         </div>
       }
 
-      <!-- Control bar -->
+      <!-- Right-click YouTube context menu -->
+      @if (contextMenu(); as menu) {
+        <div
+          class="ctx-menu"
+          [style.left.px]="menu.x"
+          [style.top.px]="menu.y"
+          (click)="$event.stopPropagation()"
+          role="menu"
+        >
+          <button type="button" role="menuitem" (click)="toggleLoop(); closeContextMenu()">
+            <span>Loop</span>
+            <span>{{ loopEnabled() ? '✓' : '' }}</span>
+          </button>
+          <button type="button" role="menuitem" (click)="copyShareUrl(false)">
+            <span>Copy video URL</span>
+          </button>
+          <button type="button" role="menuitem" (click)="copyShareUrl(true)">
+            <span>Copy video URL at current time</span>
+          </button>
+          @if (pipSupported) {
+            <button type="button" role="menuitem" (click)="togglePip(); closeContextMenu()">
+              <span>Picture-in-Picture</span>
+            </button>
+          }
+          <button type="button" role="menuitem" (click)="statsOpen.set(!statsOpen()); closeContextMenu()">
+            <span>Stats for nerds</span>
+            <span>{{ statsOpen() ? '✓' : '' }}</span>
+          </button>
+        </div>
+      }
+
+      <!-- YouTube Control Bar -->
       <div class="controls" (click)="$event.stopPropagation()">
-        <!-- Scrubber: buffered ranges behind, played progress in front, hover preview above. -->
+        <!-- Scrubber: chapter segments, hover ghost, buffered track, YouTube red played track, clamped filmstrip preview -->
         <div
           class="scrub"
           #scrub
+          role="slider"
+          aria-label="Seek"
+          [attr.aria-valuemin]="0"
+          [attr.aria-valuemax]="duration()"
+          [attr.aria-valuenow]="displayTime()"
+          [attr.aria-valuetext]="timecode(displayTime()) + ' of ' + timecode(duration())"
           (pointerdown)="startScrub($event)"
           (pointermove)="onScrubHover($event)"
-          (pointerleave)="hoverTime.set(null)"
+          (pointerleave)="onScrubLeave()"
         >
-          <div class="track">
+          <div class="track" [class.has-chapters]="chapterSpans().length > 0">
             @for (range of bufferedRanges(); track range.start) {
               <div
                 class="buffered"
@@ -220,22 +306,32 @@ interface QualityOption {
                 [style.width.%]="range.width"
               ></div>
             }
+            @if (hoverTime() !== null && hoverPercent() > playedPercent()) {
+              <div
+                class="hover-ghost"
+                [style.left.%]="playedPercent()"
+                [style.width.%]="hoverPercent() - playedPercent()"
+              ></div>
+            }
             <div class="played" [style.width.%]="playedPercent()"></div>
-            <!--
-              Chapter dividers. Thin gaps cut into the bar at each boundary rather than separate
-              sub-bars: the played fill and buffered ranges already span the whole track, so drawing
-              per-chapter bars would mean re-implementing both on top of them.
-            -->
+
             @for (chapter of chapterSpans(); track chapter.id) {
               @if (chapter.leftPercent > 0) {
                 <div class="chapter-divider" [style.left.%]="chapter.leftPercent"></div>
+              }
+              @if (hoveredChapter()?.id === chapter.id && chapter.widthPercent > 0) {
+                <div
+                  class="chapter-hover-band"
+                  [style.left.%]="chapter.leftPercent"
+                  [style.width.%]="chapter.widthPercent"
+                ></div>
               }
             }
             <div class="knob" [style.left.%]="playedPercent()"></div>
           </div>
 
           @if (hoverTime() !== null) {
-            <div class="preview" [style.left.%]="hoverPercent()">
+            <div class="preview" [style.left.%]="previewLeftPercent()">
               @if (spriteStyle(); as sprite) {
                 <div
                   class="preview-thumb"
@@ -245,7 +341,6 @@ interface QualityOption {
                   [style.height.px]="sprite.height"
                 ></div>
               }
-              <!-- Which agenda item you would land on, above the timecode, as YouTube does. -->
               @if (hoveredChapter(); as chapter) {
                 <span class="preview-chapter">{{ chapter.title }}</span>
               }
@@ -255,15 +350,62 @@ interface QualityOption {
         </div>
 
         <div class="buttons">
-          <button class="icon" type="button" (click)="togglePlay()" [attr.aria-label]="playing() ? 'Pause' : 'Play'">
-            {{ playing() ? '⏸' : '▶' }}
+          <!-- Play / Pause -->
+          <button
+            class="icon"
+            type="button"
+            (click)="togglePlay()"
+            [attr.aria-label]="playing() ? 'Pause (k)' : 'Play (k)'"
+            [title]="playing() ? 'Pause (k)' : 'Play (k)'"
+          >
+            @if (playing()) {
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
+              </svg>
+            } @else {
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                <path d="M8 5v14l11-7z" />
+              </svg>
+            }
           </button>
-          <button class="icon" type="button" (click)="skip(-10)" aria-label="Back 10 seconds">⏪</button>
-          <button class="icon" type="button" (click)="skip(10)" aria-label="Forward 10 seconds">⏩</button>
 
-          <div class="volume">
-            <button class="icon" type="button" (click)="toggleMute()" [attr.aria-label]="muted() ? 'Unmute' : 'Mute'">
-              {{ muted() || volume() === 0 ? '🔇' : volume() < 0.5 ? '🔉' : '🔊' }}
+          <!-- Next recording (YouTube-style Shift+N when queue has another item) -->
+          @if (host.upNext(); as next) {
+            <button
+              class="icon"
+              type="button"
+              (click)="playNextRecording()"
+              aria-label="Next recording (Shift+N)"
+              [title]="'Next: ' + next.video.title + ' (Shift+N)'"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" />
+              </svg>
+            </button>
+          }
+
+          <!-- Volume (hover/focus expands slider just like YouTube) -->
+          <div class="volume" [class.open]="volumeActive()">
+            <button
+              class="icon"
+              type="button"
+              (click)="toggleMute()"
+              [attr.aria-label]="muted() ? 'Unmute (m)' : 'Mute (m)'"
+              [title]="muted() ? 'Unmute (m)' : 'Mute (m)'"
+            >
+              @if (muted() || volume() === 0) {
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                  <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z" />
+                </svg>
+              } @else if (volume() < 0.5) {
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                  <path d="M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z" />
+                </svg>
+              } @else {
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                  <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" />
+                </svg>
+              }
             </button>
             <input
               class="slider"
@@ -273,110 +415,64 @@ interface QualityOption {
               step="0.01"
               [value]="muted() ? 0 : volume()"
               (input)="setVolume($event)"
+              (pointerdown)="volumeActive.set(true)"
+              (pointerup)="volumeActive.set(false)"
+              (blur)="volumeActive.set(false)"
               aria-label="Volume"
             />
           </div>
 
-          <span class="time">{{ timecode(currentTime()) }} / {{ timecode(duration()) }}</span>
+          <span class="time">{{ timecode(displayTime()) }} / {{ timecode(duration()) }}</span>
 
-          <!--
-            Which agenda item is playing, next to the clock as YouTube shows it. Clicking it opens
-            the list, which is the gesture people already expect from that label.
-          -->
+          <!-- Active chapter chip -->
           @if (activeChapter(); as chapter) {
             <button
               type="button"
               class="now-chapter"
               (click)="chaptersOpen.set(!chaptersOpen())"
-              [title]="chapter.title"
+              [title]="chapter.title + ' — click to view chapters'"
             >
-              {{ chapter.title }}
+              <span class="chapter-sep" aria-hidden="true">•</span>
+              <span class="chapter-name">{{ chapter.title }}</span>
+              <span class="chapter-chev" aria-hidden="true">›</span>
             </button>
           }
 
           <span class="spacer"></span>
 
-          <!-- Speed -->
-          <div class="menu-wrap">
-            <button class="text-btn" type="button" (click)="toggleMenu('speed')">
-              {{ speed() }}×
+          <!-- Autoplay switch (when a queue exists) -->
+          @if (host.upNext()) {
+            <button
+              class="autoplay-toggle"
+              type="button"
+              [class.on]="host.autoplayNext()"
+              (click)="host.autoplayNext.set(!host.autoplayNext())"
+              [attr.aria-pressed]="host.autoplayNext()"
+              title="Autoplay is on/off"
+              aria-label="Toggle autoplay"
+            >
+              <span class="autoplay-track"><span class="autoplay-thumb"></span></span>
             </button>
-            @if (openMenu() === 'speed') {
-              <div class="menu">
-                @for (option of SPEEDS; track option) {
-                  <button
-                    type="button"
-                    [class.on]="speed() === option"
-                    (click)="setSpeed(option)"
-                  >
-                    {{ option }}× @if (option === 1) { <span class="muted-inline">normal</span> }
-                  </button>
-                }
-              </div>
-            }
-          </div>
-
-          <!-- Quality -->
-          @if (qualityOptions().length > 1) {
-            <div class="menu-wrap">
-              <button class="text-btn" type="button" (click)="toggleMenu('quality')">
-                {{ selectedQualityLabel() }}
-              </button>
-              @if (openMenu() === 'quality') {
-                <div class="menu wide">
-                  @for (option of qualityOptions(); track option.levelIndex) {
-                    <button
-                      type="button"
-                      [class.on]="selectedLevel() === option.levelIndex"
-                      (click)="setLevel(option.levelIndex)"
-                    >
-                      {{ option.label }}
-                      <span class="muted-inline">{{ option.detail }}</span>
-                    </button>
-                  }
-                </div>
-              }
-            </div>
           }
 
-          <button
-            class="icon"
-            type="button"
-            [class.on]="rotation() !== 0"
-            (click)="rotate()"
-            [attr.aria-label]="'Rotate (currently ' + rotation() + ' degrees)'"
-            title="Rotate — for footage recorded sideways"
-          >
-            ⟳
-          </button>
-
-          <!-- Only offered when there is actually a transcript to show. -->
+          <!-- Subtitles / CC (YouTube red underline when active) -->
           @if (cues().length) {
             <button
-              class="icon"
+              class="icon cc-btn"
               type="button"
-              [class.on]="captionsOn()"
+              [class.cc-on]="captionsOn()"
               (click)="toggleCaptions()"
-              [attr.aria-label]="captionsOn() ? 'Hide captions' : 'Show captions'"
+              [attr.aria-label]="captionsOn() ? 'Hide captions (c)' : 'Show captions (c)'"
               [attr.aria-pressed]="captionsOn()"
+              title="Subtitles/closed captions (c)"
             >
-              CC
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                <path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1c0 .55-.45 1-1 1H7c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1c0 .55-.45 1-1 1h-3c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v1z" />
+              </svg>
             </button>
           }
 
-          <button
-            class="icon"
-            type="button"
-            [class.on]="loopEnabled()"
-            (click)="loopEnabled.set(!loopEnabled())"
-            [attr.aria-label]="loopEnabled() ? 'Turn off loop' : 'Loop this recording'"
-            [attr.aria-pressed]="loopEnabled()"
-            title="Loop"
-          >
-            ↻
-          </button>
-
-          <!-- Same rule as captions: no agenda, no button. -->
+          <!-- Chapters list toggle -->
           @if (chapterSpans().length) {
             <button
               class="icon"
@@ -387,57 +483,156 @@ interface QualityOption {
               [attr.aria-pressed]="chaptersOpen()"
               title="Chapters"
             >
-              ☰
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                <path d="M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z" />
+              </svg>
             </button>
           }
 
-          <button
-            class="icon"
-            type="button"
-            [class.on]="statsOpen()"
-            (click)="statsOpen.set(!statsOpen())"
-            aria-label="Stream stats"
-          >
-            📊
-          </button>
+          <!-- YouTube Settings Gear Menu (Speed, Quality, Loop, Rotate, Stats for nerds) -->
+          <div class="menu-wrap">
+            <button
+              class="icon gear-btn"
+              type="button"
+              [class.open]="settingsOpen()"
+              (click)="toggleSettings()"
+              aria-label="Settings"
+              [attr.aria-expanded]="settingsOpen()"
+              title="Settings"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                <path d="M19.14 12.94c.04-.31.06-.63.06-.94 0-.31-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.31-.07.63-.07.94s.02.63.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z" />
+              </svg>
+              @if (isActiveHd()) {
+                <span class="hd-pip">HD</span>
+              }
+            </button>
 
+            @if (settingsOpen()) {
+              <div class="yt-settings" role="menu">
+                @if (settingsView() === 'main') {
+                  <button type="button" class="yt-row" (click)="toggleLoop()">
+                    <span class="yt-row-label">Loop</span>
+                    <span class="yt-row-val">{{ loopEnabled() ? 'On' : 'Off' }}</span>
+                  </button>
+                  <button type="button" class="yt-row" (click)="settingsView.set('speed')">
+                    <span class="yt-row-label">Playback speed</span>
+                    <span class="yt-row-val">{{ speed() === 1 ? 'Normal' : speed() + '×' }} ›</span>
+                  </button>
+                  @if (qualityOptions().length > 1) {
+                    <button type="button" class="yt-row" (click)="settingsView.set('quality')">
+                      <span class="yt-row-label">Quality</span>
+                      <span class="yt-row-val">{{ selectedQualityLabel() }} ›</span>
+                    </button>
+                  }
+                  <button type="button" class="yt-row" (click)="rotate()">
+                    <span class="yt-row-label">Rotate video</span>
+                    <span class="yt-row-val">{{ rotation() }}°</span>
+                  </button>
+                  <button type="button" class="yt-row" (click)="statsOpen.set(!statsOpen()); settingsOpen.set(false)">
+                    <span class="yt-row-label">Stats for nerds</span>
+                    <span class="yt-row-val">{{ statsOpen() ? 'On' : 'Off' }}</span>
+                  </button>
+                } @else if (settingsView() === 'speed') {
+                  <button type="button" class="yt-subhead" (click)="settingsView.set('main')">
+                    ‹ Playback speed
+                  </button>
+                  @for (option of SPEEDS; track option) {
+                    <button
+                      type="button"
+                      class="yt-opt"
+                      [class.on]="speed() === option"
+                      (click)="setSpeed(option)"
+                    >
+                      <span class="yt-check">{{ speed() === option ? '✓' : '' }}</span>
+                      <span>{{ option === 1 ? 'Normal' : option + '×' }}</span>
+                    </button>
+                  }
+                } @else if (settingsView() === 'quality') {
+                  <button type="button" class="yt-subhead" (click)="settingsView.set('main')">
+                    ‹ Quality
+                  </button>
+                  @for (option of qualityOptions(); track option.levelIndex) {
+                    <button
+                      type="button"
+                      class="yt-opt"
+                      [class.on]="selectedLevel() === option.levelIndex"
+                      (click)="setLevel(option.levelIndex)"
+                    >
+                      <span class="yt-check">{{ selectedLevel() === option.levelIndex ? '✓' : '' }}</span>
+                      <span>{{ option.label }}</span>
+                      @if (option.hd) {
+                        <span class="hd-badge">HD</span>
+                      }
+                      <span class="muted-inline yt-detail">{{ option.detail }}</span>
+                    </button>
+                  }
+                }
+              </div>
+            }
+          </div>
+
+          <!-- Picture-in-Picture / Miniplayer -->
           @if (pipSupported) {
-            <button class="icon" type="button" (click)="togglePip()" aria-label="Picture in picture">
-              ⧉
+            <button
+              class="icon"
+              type="button"
+              (click)="togglePip()"
+              aria-label="Picture in picture (p / i)"
+              title="Miniplayer / Picture-in-Picture (p)"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                <path d="M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z" />
+              </svg>
             </button>
           }
-          <!--
-            Theater mode. Hidden in fullscreen, where it would do nothing: fullscreen is already
-            strictly wider, so offering both would present a choice with no visible effect.
-          -->
+
+          <!-- Theater mode -->
           @if (!isFullscreen()) {
             <button
               class="icon"
               type="button"
               [class.on]="theater()"
               (click)="toggleTheater()"
-              [attr.aria-label]="theater() ? 'Exit theater mode' : 'Theater mode'"
+              [attr.aria-label]="theater() ? 'Default view (t)' : 'Theater mode (t)'"
               [attr.aria-pressed]="theater()"
               title="Theater mode (t)"
             >
-              {{ theater() ? '▭' : '▬' }}
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                @if (theater()) {
+                  <path d="M19 7H5v10h14V7zm2-4H3c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z" />
+                } @else {
+                  <path d="M19 6H5c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 10H5V8h14v8z" />
+                }
+              </svg>
             </button>
           }
+
+          <!-- Fullscreen -->
           <button
             class="icon"
             type="button"
             (click)="toggleFullscreen()"
-            [attr.aria-label]="isFullscreen() ? 'Exit fullscreen' : 'Fullscreen'"
+            [attr.aria-label]="isFullscreen() ? 'Exit fullscreen (f)' : 'Fullscreen (f)'"
+            title="Fullscreen (f)"
           >
-            {{ isFullscreen() ? '⤡' : '⛶' }}
+            @if (isFullscreen()) {
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                <path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z" />
+              </svg>
+            } @else {
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z" />
+              </svg>
+            }
           </button>
         </div>
       </div>
     </div>
 
     <p class="shortcuts muted">
-      <strong>Keys:</strong> space play/pause · ←/→ 5s · J/L 10s · ↑/↓ volume · M mute · F fullscreen
-      · T theater · P picture-in-picture · 0–9 jump to % · , / . frame step
+      <strong>Keys:</strong> Space / K play/pause · ←/→ 5s · J/L 10s · ↑/↓ volume · M mute · C captions
+      · &lt;/&gt; speed · F fullscreen · T theater · P/I PiP · Shift+N next · 0–9 jump to % · , / . frame step · hold video 2×
     </p>
   `,
   styles: [
@@ -450,27 +645,12 @@ interface QualityOption {
         outline: none;
         aspect-ratio: 16 / 9;
         width: 100%;
+        user-select: none;
       }
       .player:focus-visible {
         box-shadow: 0 0 0 2px var(--accent);
       }
-      .player.fullscreen {
-        border-radius: 0;
-        aspect-ratio: auto;
-        height: 100%;
-      }
-      /*
-        Theater needs exactly what fullscreen needs, and for the same reason.
-
-        .player above is aspect-ratio 16/9 at width 100%. The host layer sizes itself from the
-        slot's measured box, and in theater that box is deliberately SHORTER than 16/9 so the player
-        fits on screen. Without this rule the player ignores that height, computes its own from its
-        width, and overflows the layer by hundreds of pixels — which put the controls off the bottom
-        and left the picture sitting over the page below it.
-
-        Dropping the ratio and filling the layer instead hands the sizing decision to the one place
-        that knows the viewport. object-fit: contain on the video letterboxes the difference.
-      */
+      .player.fullscreen,
       .player.theater {
         border-radius: 0;
         aspect-ratio: auto;
@@ -484,29 +664,122 @@ interface QualityOption {
         object-fit: contain;
       }
 
-      /* ---- centre overlays ---- */
-      .overlay-play {
+      /* ---- YouTube big red play button + center flash + seek ripples ---- */
+      .yt-big-play {
         position: absolute;
         inset: 0;
         margin: auto;
-        width: 76px;
-        height: 76px;
-        border-radius: 50%;
+        width: 68px;
+        height: 48px;
         border: none;
-        background: #0f172acc;
-        color: #fff;
-        font-size: 28px;
-        cursor: pointer;
+        background: none;
         padding: 0;
+        cursor: pointer;
+        opacity: 0.9;
+        transition: transform 0.12s ease, opacity 0.12s ease;
       }
+      .yt-big-play:hover {
+        opacity: 1;
+        transform: scale(1.06);
+      }
+      .yt-big-play-bg {
+        fill: #212121cc;
+        transition: fill 0.12s ease;
+      }
+      .yt-big-play:hover .yt-big-play-bg {
+        fill: #ff0033;
+      }
+
+      .center-flash {
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: 56px;
+        height: 56px;
+        border-radius: 50%;
+        background: rgba(0, 0, 0, 0.58);
+        color: #fff;
+        display: grid;
+        place-items: center;
+        pointer-events: none;
+        animation: yt-bezel 0.45s ease-out forwards;
+      }
+      @keyframes yt-bezel {
+        0% {
+          opacity: 0.95;
+          transform: scale(0.85);
+        }
+        100% {
+          opacity: 0;
+          transform: scale(1.35);
+        }
+      }
+
+      .seek-ripple {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 38%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        background: radial-gradient(circle, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.08) 65%, transparent 72%);
+        color: #fff;
+        pointer-events: none;
+        z-index: 2;
+      }
+      .seek-ripple.left {
+        left: 0;
+        border-top-right-radius: 50% 100%;
+        border-bottom-right-radius: 50% 100%;
+      }
+      .seek-ripple.right {
+        right: 0;
+        border-top-left-radius: 50% 100%;
+        border-bottom-left-radius: 50% 100%;
+      }
+      .seek-chevrons {
+        font-size: 22px;
+        font-weight: 800;
+        letter-spacing: 2px;
+      }
+      .seek-label {
+        font-size: 12px;
+        font-weight: 600;
+      }
+
+      .top-pill {
+        position: absolute;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 14px;
+        border-radius: 999px;
+        background: rgba(0, 0, 0, 0.72);
+        color: #fff;
+        font-size: 13px;
+        font-weight: 600;
+        pointer-events: none;
+        z-index: 4;
+      }
+      .pill-arrows {
+        letter-spacing: 1px;
+        color: #ff4e45;
+      }
+
       .spinner {
         position: absolute;
         inset: 0;
         margin: auto;
-        width: 46px;
-        height: 46px;
+        width: 48px;
+        height: 48px;
         border: 3px solid #ffffff33;
-        border-top-color: var(--accent);
+        border-top-color: #fff;
         border-radius: 50%;
         animation: spin 0.8s linear infinite;
         pointer-events: none;
@@ -542,8 +815,7 @@ interface QualityOption {
       /* ---- captions ---- */
       .caption {
         position: absolute;
-        /* Above the control bar, so it is not covered when the controls are showing. */
-        bottom: 72px;
+        bottom: 68px;
         left: 50%;
         transform: translateX(-50%);
         max-width: 84%;
@@ -554,13 +826,11 @@ interface QualityOption {
       .caption span {
         display: inline-block;
         padding: 4px 10px;
-        border-radius: 6px;
-        background: #000000b8;
+        border-radius: 4px;
+        background: rgba(8, 8, 8, 0.75);
         color: #fff;
         font-size: 17px;
         line-height: 1.35;
-        /* Keeps the text legible over a bright frame without a full-width bar. */
-        text-shadow: 0 1px 2px #000;
       }
       .controls-hidden .caption {
         bottom: 24px;
@@ -578,10 +848,9 @@ interface QualityOption {
         gap: 4px 10px;
         padding: 8px 10px;
         border-radius: 8px;
-        background: #0f172aee;
+        background: rgba(15, 15, 15, 0.9);
         border: 1px solid #334155;
         font-size: 13px;
-        /* Above the video, below the fatal-error overlay and the controls. */
         z-index: 2;
       }
       .resume-main {
@@ -603,24 +872,21 @@ interface QualityOption {
         text-decoration: underline;
       }
 
-      /* ---- stats ---- */
-      /* ---- chapters ---- */
-      /* Left, mirroring the stats panel on the right, so both can be open without overlapping. */
+      /* ---- chapters + stats ---- */
       .chapters {
         position: absolute;
         top: 10px;
         left: 10px;
-        background: #0f172aee;
-        border: 1px solid #334155;
+        background: rgba(20, 20, 20, 0.94);
+        border: 1px solid #ffffff22;
         border-radius: 10px;
         padding: 10px 12px;
         font-size: 12px;
         min-width: 220px;
         max-width: min(360px, calc(100% - 20px));
-        /* A long agenda scrolls inside the panel rather than growing past the video. */
-        max-height: calc(100% - 20px);
+        max-height: calc(100% - 80px);
         overflow-y: auto;
-        z-index: 3;
+        z-index: 5;
       }
       .chapters-head {
         display: flex;
@@ -643,75 +909,38 @@ interface QualityOption {
         border: 0;
         color: inherit;
         font: inherit;
-        padding: 5px 6px;
+        padding: 6px 8px;
         border-radius: 6px;
         cursor: pointer;
       }
       .chapter-row:hover,
       .chapter-row:focus-visible {
-        background: #1e293b;
+        background: #ffffff1a;
       }
       .chapter-row.current {
-        background: #1e293b;
-        /* The bar, not colour alone — the current row must be identifiable without colour vision. */
-        box-shadow: inset 3px 0 0 var(--accent, #38bdf8);
+        background: #ffffff1f;
+        box-shadow: inset 3px 0 0 #ff0033;
       }
       .chapter-time {
-        color: var(--muted);
+        color: #3ea6ff;
         font-variant-numeric: tabular-nums;
       }
       .chapter-row.current .chapter-title {
         font-weight: 600;
       }
-      /* Divider cut into the scrubber at each boundary. Non-interactive: the click belongs to the
-         track underneath, so seeking still works when the pointer lands exactly on a marker. */
-      .chapter-divider {
-        position: absolute;
-        top: 0;
-        bottom: 0;
-        width: 2px;
-        margin-left: -1px;
-        background: #0f172a;
-        pointer-events: none;
-      }
-      .preview-chapter {
-        display: block;
-        max-width: 180px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        text-align: center;
-        font-size: 11px;
-        color: #e2e8f0;
-      }
-      /* Truncates rather than pushing the controls around as chapter titles change length. */
-      .now-chapter {
-        background: none;
-        border: 0;
-        color: var(--muted);
-        font: inherit;
-        cursor: pointer;
-        padding: 0 4px;
-        max-width: 22ch;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .now-chapter:hover {
-        color: #e2e8f0;
-      }
 
       .stats {
         position: absolute;
-        top: 10px;
-        right: 10px;
-        background: #0f172aee;
-        border: 1px solid #334155;
-        border-radius: 10px;
+        top: 12px;
+        right: 12px;
+        background: rgba(18, 18, 18, 0.9);
+        border: 1px solid #ffffff22;
+        border-radius: 8px;
         padding: 10px 12px;
         font-size: 12px;
-        min-width: 218px;
-        max-width: calc(100% - 20px);
+        min-width: 224px;
+        max-width: calc(100% - 24px);
+        z-index: 5;
       }
       .stats-head {
         display: flex;
@@ -726,7 +955,7 @@ interface QualityOption {
         margin: 0;
       }
       .stats dt {
-        color: var(--muted);
+        color: #aaa;
       }
       .stats dd {
         margin: 0;
@@ -734,15 +963,44 @@ interface QualityOption {
         font-variant-numeric: tabular-nums;
       }
 
-      /* ---- control bar ---- */
+      /* ---- right-click context menu ---- */
+      .ctx-menu {
+        position: absolute;
+        min-width: 215px;
+        background: rgba(24, 24, 24, 0.95);
+        border: 1px solid #ffffff1f;
+        border-radius: 8px;
+        padding: 6px 0;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+        z-index: 12;
+      }
+      .ctx-menu button {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        width: 100%;
+        padding: 8px 14px;
+        border: none;
+        background: none;
+        color: #f1f1f1;
+        font-size: 13px;
+        text-align: left;
+        cursor: pointer;
+      }
+      .ctx-menu button:hover {
+        background: #ffffff1a;
+      }
+
+      /* ---- YouTube control bar & red scrubber ---- */
       .controls {
         position: absolute;
         left: 0;
         right: 0;
         bottom: 0;
-        padding: 24px 12px 8px;
-        background: linear-gradient(transparent, #000000d9);
+        padding: 28px 12px 6px;
+        background: linear-gradient(transparent, rgba(0, 0, 0, 0.84));
         transition: opacity 0.2s;
+        z-index: 4;
       }
       .controls-hidden .controls {
         opacity: 0;
@@ -753,30 +1011,55 @@ interface QualityOption {
       }
 
       .scrub {
-        padding: 8px 0;
+        padding: 9px 0 6px;
         cursor: pointer;
         position: relative;
         touch-action: none;
       }
       .track {
         position: relative;
+        height: 3px;
+        background: rgba(255, 255, 255, 0.24);
+        transition: height 0.1s ease;
+      }
+      .scrub:hover .track,
+      .player.scrubbing .track {
         height: 5px;
-        background: #ffffff2e;
-        border-radius: 999px;
       }
       .buffered,
+      .hover-ghost,
       .played {
         position: absolute;
         top: 0;
         bottom: 0;
-        border-radius: 999px;
       }
       .buffered {
-        background: #ffffff45;
+        background: rgba(255, 255, 255, 0.42);
+      }
+      .hover-ghost {
+        background: rgba(255, 255, 255, 0.5);
+        pointer-events: none;
       }
       .played {
-        background: var(--accent);
+        background: #ff0033;
         left: 0;
+      }
+      .chapter-divider {
+        position: absolute;
+        top: -1px;
+        bottom: -1px;
+        width: 2px;
+        margin-left: -1px;
+        background: #000;
+        pointer-events: none;
+        z-index: 2;
+      }
+      .chapter-hover-band {
+        position: absolute;
+        top: -2px;
+        bottom: -2px;
+        background: rgba(255, 255, 255, 0.28);
+        pointer-events: none;
       }
       .knob {
         position: absolute;
@@ -785,126 +1068,272 @@ interface QualityOption {
         height: 13px;
         margin-left: -6.5px;
         border-radius: 50%;
-        background: var(--accent);
-        transform: translateY(-50%);
+        background: #ff0033;
+        transform: translateY(-50%) scale(0);
+        transition: transform 0.1s ease;
+        z-index: 3;
+      }
+      .scrub:hover .knob,
+      .player.scrubbing .knob {
+        transform: translateY(-50%) scale(1);
       }
 
       .preview {
         position: absolute;
-        bottom: 26px;
+        bottom: 24px;
         transform: translateX(-50%);
         display: flex;
         flex-direction: column;
         align-items: center;
-        gap: 3px;
+        gap: 4px;
         pointer-events: none;
+        z-index: 6;
       }
       .preview-thumb {
         background-repeat: no-repeat;
-        border: 1px solid #475569;
-        border-radius: 4px;
+        border: 2px solid #fff;
+        border-radius: 6px;
         max-width: 176px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.6);
+      }
+      .preview-chapter {
+        max-width: 190px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        text-align: center;
+        font-size: 12px;
+        font-weight: 600;
+        color: #fff;
+        text-shadow: 0 1px 4px #000;
       }
       .preview-time {
-        background: #000000cc;
+        background: rgba(15, 15, 15, 0.88);
+        color: #fff;
         border-radius: 4px;
-        padding: 1px 6px;
+        padding: 2px 6px;
         font-size: 12px;
+        font-weight: 600;
         font-variant-numeric: tabular-nums;
       }
 
       .buttons {
         display: flex;
         align-items: center;
-        gap: 4px;
+        gap: 2px;
       }
       .spacer {
         flex: 1;
       }
-      .icon,
-      .text-btn {
+      .icon {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
         background: none;
         border: none;
         color: #fff;
         cursor: pointer;
-        padding: 5px 7px;
+        padding: 6px;
         border-radius: 6px;
         width: auto;
-        font-size: 15px;
-        line-height: 1;
+        opacity: 0.92;
       }
-      .text-btn {
-        font-size: 12px;
-        font-weight: 700;
-      }
-      .icon:hover,
-      .text-btn:hover {
-        background: #ffffff26;
+      .icon:hover {
+        opacity: 1;
+        background: rgba(255, 255, 255, 0.14);
       }
       .icon.on {
-        color: var(--accent);
+        color: #3ea6ff;
       }
-      .time {
-        font-size: 12px;
-        font-variant-numeric: tabular-nums;
-        color: #e2e8f0;
-        margin-left: 6px;
-        white-space: nowrap;
+      .cc-btn.cc-on::after {
+        content: '';
+        position: absolute;
+        left: 7px;
+        right: 7px;
+        bottom: 3px;
+        height: 2.5px;
+        border-radius: 2px;
+        background: #ff0033;
       }
 
+      /* Volume slider expands smoothly like YouTube */
       .volume {
         display: flex;
         align-items: center;
       }
       .slider {
-        width: 74px;
+        width: 0;
+        opacity: 0;
+        margin: 0;
         padding: 0;
         border: none;
         background: none;
-        accent-color: var(--accent);
+        accent-color: #fff;
         cursor: pointer;
+        transition: width 0.16s ease, opacity 0.16s ease, margin 0.16s ease;
+      }
+      .volume:hover .slider,
+      .volume:focus-within .slider,
+      .volume.open .slider {
+        width: 58px;
+        opacity: 1;
+        margin: 0 4px 0 2px;
       }
 
+      .time {
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        color: #eee;
+        margin-left: 6px;
+        white-space: nowrap;
+      }
+
+      .now-chapter {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        background: none;
+        border: 0;
+        color: #ddd;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        padding: 4px 6px;
+        border-radius: 4px;
+        max-width: 24ch;
+      }
+      .now-chapter:hover {
+        color: #fff;
+        background: rgba(255, 255, 255, 0.12);
+      }
+      .chapter-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* Autoplay pill switch */
+      .autoplay-toggle {
+        background: none;
+        border: none;
+        padding: 6px 8px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+      }
+      .autoplay-track {
+        position: relative;
+        width: 28px;
+        height: 12px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.35);
+        transition: background 0.15s ease;
+      }
+      .autoplay-toggle.on .autoplay-track {
+        background: rgba(255, 255, 255, 0.6);
+      }
+      .autoplay-thumb {
+        position: absolute;
+        top: -2px;
+        left: 0;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #9e9e9e;
+        transition: transform 0.15s ease, background 0.15s ease;
+      }
+      .autoplay-toggle.on .autoplay-thumb {
+        transform: translateX(12px);
+        background: #fff;
+      }
+
+      /* Settings gear + HD pip + YouTube popover */
       .menu-wrap {
         position: relative;
       }
-      .menu {
+      .gear-btn svg {
+        transition: transform 0.18s ease;
+      }
+      .gear-btn.open svg {
+        transform: rotate(30deg);
+      }
+      .hd-pip {
         position: absolute;
-        bottom: 34px;
+        top: 2px;
+        right: 1px;
+        padding: 0 2px;
+        border-radius: 2px;
+        background: #ff0033;
+        color: #fff;
+        font-size: 8px;
+        font-weight: 800;
+        line-height: 1.2;
+      }
+      .yt-settings {
+        position: absolute;
+        bottom: 42px;
         right: 0;
-        background: #0f172af7;
-        border: 1px solid #334155;
-        border-radius: 8px;
-        padding: 4px;
-        min-width: 104px;
-        z-index: 3;
+        width: 240px;
+        background: rgba(24, 24, 24, 0.95);
+        border: 1px solid #ffffff1a;
+        border-radius: 10px;
+        padding: 6px 0;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6);
+        z-index: 8;
+        max-height: 280px;
+        overflow-y: auto;
       }
-      .menu.wide {
-        min-width: 168px;
-      }
-      .menu button {
+      .yt-row,
+      .yt-opt,
+      .yt-subhead {
         display: flex;
-        justify-content: space-between;
-        gap: 10px;
+        align-items: center;
+        gap: 8px;
         width: 100%;
         background: none;
         border: none;
-        color: var(--text);
-        text-align: left;
-        padding: 7px 9px;
-        border-radius: 6px;
+        color: #f1f1f1;
+        padding: 8px 14px;
         font-size: 13px;
+        text-align: left;
         cursor: pointer;
       }
-      .menu button:hover {
-        background: #ffffff1a;
+      .yt-row:hover,
+      .yt-opt:hover,
+      .yt-subhead:hover {
+        background: rgba(255, 255, 255, 0.12);
       }
-      .menu button.on {
-        color: var(--accent);
+      .yt-row {
+        justify-content: space-between;
+      }
+      .yt-row-val {
+        color: #aaa;
+        font-size: 12px;
+      }
+      .yt-subhead {
+        font-weight: 700;
+        border-bottom: 1px solid #ffffff1a;
+        margin-bottom: 4px;
+        padding-bottom: 10px;
+      }
+      .yt-check {
+        width: 16px;
         font-weight: 700;
       }
+      .yt-opt.on {
+        font-weight: 700;
+      }
+      .hd-badge {
+        font-size: 9px;
+        font-weight: 800;
+        color: #ff4e45;
+      }
+      .yt-detail {
+        margin-left: auto;
+      }
       .muted-inline {
-        color: var(--muted);
+        color: #aaa;
         font-size: 11px;
         font-weight: 400;
       }
@@ -914,9 +1343,6 @@ interface QualityOption {
       }
 
       @media (max-width: 640px) {
-        .slider {
-          width: 48px;
-        }
         .time {
           font-size: 11px;
         }
@@ -929,22 +1355,24 @@ interface QualityOption {
       }
 
       @media (max-width: 480px) {
-        .slider {
-          display: none;
+        .volume:hover .slider,
+        .volume:focus-within .slider {
+          width: 42px;
         }
         .now-chapter {
           max-width: 12ch;
           font-size: 11px;
         }
         .buttons {
-          gap: 2px;
+          gap: 1px;
           overflow-x: auto;
           scrollbar-width: none;
         }
         .buttons::-webkit-scrollbar {
           display: none;
         }
-        .chapters, .stats {
+        .chapters,
+        .stats {
           width: calc(100% - 16px);
           max-width: calc(100% - 16px);
           left: 8px;
@@ -952,9 +1380,6 @@ interface QualityOption {
         }
       }
 
-      /* Touch users do not have a hover gesture to bring an auto-hidden bar back. Keep the bar
-         available on mobile, and let the optional controls scroll instead of clipping the primary
-         play, seek, volume, and time controls off-screen. */
       @media (pointer: coarse) {
         .controls-hidden .controls {
           opacity: 1;
@@ -972,43 +1397,11 @@ interface QualityOption {
   ],
 })
 export class VideoPlayerComponent implements OnDestroy {
-  /**
-   * The video to play. A **signal** input on purpose: when the library switches videos Angular
-   * reuses this component and only updates the input, so a plain `@Input` would leave the setup
-   * effect untracked and the previous stream still playing.
-   */
   readonly card = input.required<VideoCard>();
-  /** Start playing as soon as the manifest is parsed. */
   readonly autoplay = input(false);
-
-  /**
-   * Fired when the recording reaches the end and is not looping.
-   *
-   * <p>An event rather than the player picking the next recording itself: what plays next is a
-   * property of the library, and a player that reached into the catalogue could not be reused
-   * anywhere the catalogue is not (Picture-in-Picture, a shared link, an embedded preview).
-   */
   readonly finished = output<void>();
-
-  /**
-   * Repeat this recording instead of ending.
-   *
-   * <p>Local to the player and off by default. Deliberately not remembered between recordings: loop
-   * is a decision about the thing being watched right now, and silently carrying it into the next
-   * recording would trap someone in a replay they never asked for.
-   */
   readonly loopEnabled = signal(false);
 
-  /**
-   * Theater mode, owned by the host service.
-   *
-   * <p>Read through rather than duplicated: the player cannot resize itself — it is drawn over a
-   * slot the page reserves — so the single copy of this state has to be the one the page reads.
-   *
-   * <p>A getter, not a field. Field initialisers run in declaration order, and the injected host
-   * service is declared further down with the rest of them — reading it here would be reading
-   * `undefined`. The getter defers the read to call time, when everything is constructed.
-   */
   get theater() {
     return this.host.theater;
   }
@@ -1016,13 +1409,7 @@ export class VideoPlayerComponent implements OnDestroy {
   toggleTheater(): void {
     this.host.theater.set(!this.host.theater());
   }
-  /**
-   * Second to begin at, overriding any stored resume point.
-   *
-   * <p>Set from a shared link (`?t=`). It wins over the remembered position because it is an
-   * explicit choice by whoever opened the link, and it suppresses the "resumed from" notice — that
-   * exists to explain a jump the viewer did not ask for, which this is not.
-   */
+
   readonly startAt = input<number | null>(null);
 
   readonly SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
@@ -1034,16 +1421,12 @@ export class VideoPlayerComponent implements OnDestroy {
   private readonly shellRef = viewChild.required<ElementRef<HTMLElement>>('shell');
   private readonly scrubRef = viewChild.required<ElementRef<HTMLElement>>('scrub');
 
-  // ---- playback state (signals: zoneless CD reacts to these, not to media events) ----
+  // ---- playback state ----
   readonly playing = signal(false);
   readonly buffering = signal(false);
   readonly currentTime = signal(0);
   readonly duration = signal(0);
-  /**
-   * Seeded from stored preferences, so volume, speed and captions survive a reload the way they do
-   * on any other player. Read once at construction rather than in an effect: these feed the media
-   * element's initial setup, which happens before any effect would first run.
-   */
+
   private readonly prefs = inject(PlayerPreferencesService);
   private readonly storedPrefs = this.prefs.load();
 
@@ -1053,14 +1436,28 @@ export class VideoPlayerComponent implements OnDestroy {
   readonly isFullscreen = signal(false);
   readonly controlsVisible = signal(true);
   readonly statsOpen = signal(false);
-  readonly openMenu = signal<'speed' | 'quality' | null>(null);
+  readonly settingsOpen = signal(false);
+  readonly settingsView = signal<SettingsView>('main');
+  readonly volumeActive = signal(false);
   readonly fatalError = signal<string | null>(null);
   readonly hoverTime = signal<number | null>(null);
+  readonly scrubTime = signal<number | null>(null);
+  readonly isScrubbing = signal(false);
   readonly bufferedRanges = signal<{ start: number; width: number }[]>([]);
+
+  // ---- YouTube feedback overlays (ripples, center flash, hold-to-2x, context menu) ----
+  readonly seekFeedback = signal<{ side: 'left' | 'right'; seconds: number } | null>(null);
+  readonly centerFlash = signal<'play' | 'pause' | null>(null);
+  readonly holdSpeedActive = signal(false);
+  readonly bezelToast = signal<string | null>(null);
+  readonly contextMenu = signal<{ x: number; y: number } | null>(null);
+
+  /** Visual playhead time: tracks scrubTime smoothly during drag, otherwise element currentTime. */
+  readonly displayTime = computed(() => this.scrubTime() ?? this.currentTime());
 
   // ---- adaptive-stream state ----
   readonly levels = signal<Level[]>([]);
-  readonly selectedLevel = signal(-1);   // -1 = Auto
+  readonly selectedLevel = signal(-1);
   readonly activeLevel = signal(-1);
   readonly bandwidth = signal(0);
   readonly bufferAhead = signal(0);
@@ -1070,7 +1467,7 @@ export class VideoPlayerComponent implements OnDestroy {
 
   readonly playedPercent = computed(() => {
     const total = this.duration();
-    return total > 0 ? Math.min(100, (this.currentTime() / total) * 100) : 0;
+    return total > 0 ? Math.min(100, (this.displayTime() / total) * 100) : 0;
   });
 
   readonly hoverPercent = computed(() => {
@@ -1079,12 +1476,13 @@ export class VideoPlayerComponent implements OnDestroy {
     return total > 0 && at !== null ? Math.min(100, Math.max(0, (at / total) * 100)) : 0;
   });
 
-  /** Auto plus one entry per ladder rung, highest quality first. */
+  /** Clamped hover thumbnail center so preview never overflows off the left/right edges. */
+  readonly previewLeftPercent = computed(() => Math.min(88, Math.max(12, this.hoverPercent())));
+
   readonly qualityOptions = computed<QualityOption[]>(() => {
     const levels = this.levels();
     if (!levels.length) return [];
-    const options: QualityOption[] = [{ levelIndex: -1, label: 'Auto', detail: 'adapts to network' }];
-    // hls.js orders levels lowest-first; the menu reads better highest-first.
+    const options: QualityOption[] = [{ levelIndex: -1, label: 'Auto', detail: 'adapts to network', hd: false }];
     levels
       .map((level, index) => ({ level, index }))
       .sort((a, b) => b.level.height - a.level.height)
@@ -1093,6 +1491,7 @@ export class VideoPlayerComponent implements OnDestroy {
           levelIndex: index,
           label: `${level.height}p`,
           detail: `${Math.round((level.bitrate ?? 0) / 1000)} kbps`,
+          hd: level.height >= 720,
         });
       });
     return options;
@@ -1107,6 +1506,13 @@ export class VideoPlayerComponent implements OnDestroy {
     }
     const level = this.levels()[selected];
     return level ? `${level.height}p` : 'Auto';
+  });
+
+  readonly isActiveHd = computed(() => {
+    const active = this.activeLevel();
+    if (active < 0) return false;
+    const level = this.levels()[active];
+    return level ? level.height >= 720 : false;
   });
 
   readonly activeLevelLabel = computed(() => {
@@ -1124,16 +1530,11 @@ export class VideoPlayerComponent implements OnDestroy {
       : `${Math.round(bits / 1000)} kbps`;
   });
 
-  /** Segments in the rung being played (falls back to the catalogue total). */
   readonly segmentsPerRendition = computed(() => {
     const video = this.card().video;
     return video.renditions.length ? video.renditions[0].segmentCount : video.totalSegments;
   });
 
-  /**
-   * CSS to show the filmstrip tile for the hovered second. The sprite is one image; the tile is
-   * selected purely by shifting the background — no extra network request per preview.
-   */
   readonly spriteStyle = computed(() => {
     const card = this.card();
     const sprite = card.video.sprite;
@@ -1153,39 +1554,17 @@ export class VideoPlayerComponent implements OnDestroy {
     };
   });
 
-  // ---- resume ----------------------------------------------------------------
-
   private readonly progress = inject(PlaybackProgressService);
   private readonly videos = inject(VideoService);
-  /** Theater mode and the up-next queue live here — the player is drawn over its slot. */
-  private readonly host = inject(PlayerHostService);
+  readonly host = inject(PlayerHostService);
   private readonly features = inject(FeatureService);
 
-  /** Set when this video started somewhere other than zero, so the UI can offer "start over". */
   readonly resumedFrom = signal<number | null>(null);
-  /** Where the resume landed in the segment index. Arrives after playback has already begun. */
   readonly resumeLocation = signal<SegmentLocation | null>(null);
 
-  // ---- rotation --------------------------------------------------------------
-  //
-  // Viewer-side only: a CSS transform on the element, costing the server nothing. Footage that
-  // carries rotation metadata is already upright by this point — FFmpeg auto-rotates on decode and
-  // `probe` swaps the dimensions so the ladder is built on the displayed shape. What this fixes is
-  // the case nothing can detect: video shot sideways with no metadata saying so.
-  //
-  // Rotating permanently would mean re-encoding the whole ladder, since MPEG-TS carries no rotation
-  // flag to set — an expensive job on a host that already struggles to transcode once.
-
-  /** Quarter turns clockwise: 0, 90, 180 or 270 degrees. */
+  // ---- rotation ----
   readonly rotation = signal(0);
 
-  /**
-   * The transform applied to the video element.
-   *
-   * <p>A quarter turn swaps which way the element's width and height run, so a 16:9 element rotated
-   * inside a 16:9 box overflows badly. Scaling by the shorter/longer side ratio brings it back
-   * inside — the same reason a rotated photo has to shrink to fit the page it was upright on.
-   */
   readonly videoTransform = computed(() => {
     const degrees = this.rotation();
     if (degrees === 0) return 'none';
@@ -1193,7 +1572,6 @@ export class VideoPlayerComponent implements OnDestroy {
     return `rotate(${degrees}deg) scale(${this.quarterTurnScale()})`;
   });
 
-  /** Recomputed on rotate, on resize and on entering fullscreen — the box changes shape each time. */
   private readonly quarterTurnScale = signal(1);
 
   private measureRotationFit(): void {
@@ -1204,71 +1582,40 @@ export class VideoPlayerComponent implements OnDestroy {
     this.quarterTurnScale.set(Math.min(width / height, height / width));
   }
 
-  /** Cycle a quarter turn clockwise. */
   rotate(): void {
     this.rotation.update((degrees) => (degrees + 90) % 360);
     this.measureRotationFit();
   }
 
-  // ---- captions --------------------------------------------------------------
-
-  /** Parsed caption cues, empty when the recording has no transcript. */
+  // ---- captions ----
   readonly cues = signal<TranscriptCue[]>([]);
-  /**
-   * Whether to draw the caption line over the video.
-   *
-   * <p>Remembered between visits. Someone who needs captions needs them on every recording, and
-   * making them switch that on each time is the kind of small repeated friction that matters most
-   * to the people who rely on it.
-   */
   readonly captionsOn = signal(this.storedPrefs.captions);
 
-  /**
-   * The cue covering the playhead.
-   *
-   * <p>A linear scan, and deliberately not indexed: `currentTime` is written every frame, so this
-   * recomputes ~60×/s, but even a three-hour recording is only a few thousand cues and the scan
-   * short-circuits. A binary search would be faster in principle and slower to get right.
-   */
   readonly activeCue = computed(() => {
     const at = this.currentTime();
     return this.cues().find((c) => at >= c.startSeconds && at < c.endSeconds) ?? null;
   });
 
-  // ---- chapters ---------------------------------------------------------------
-
-  /**
-   * The agenda, with each chapter's end filled in.
-   *
-   * <p>The server sends only start times, because an end is the next chapter's start and storing
-   * both invites the two to disagree. The player needs spans though — to size the marker segments on
-   * the progress bar and to decide which chapter the playhead is inside — so the ends are derived
-   * here, once, rather than at every read. The last chapter runs to the duration; while the metadata
-   * is still loading that is 0, so it falls back to the start and simply renders as a zero-width
-   * final segment until the duration arrives.
-   */
+  // ---- chapters ----
   readonly chapterSpans = computed(() => {
     const chapters = this.card()?.chapters ?? [];
     const total = this.duration();
     return chapters.map((chapter, index) => {
       const next = chapters[index + 1];
       const end = next ? next.startSeconds : Math.max(total, chapter.startSeconds);
-      return { ...chapter, endSeconds: end, widthPercent: total > 0 ? ((end - chapter.startSeconds) / total) * 100 : 0, leftPercent: total > 0 ? (chapter.startSeconds / total) * 100 : 0 };
+      return {
+        ...chapter,
+        endSeconds: end,
+        widthPercent: total > 0 ? ((end - chapter.startSeconds) / total) * 100 : 0,
+        leftPercent: total > 0 ? (chapter.startSeconds / total) * 100 : 0,
+      };
     });
   });
 
-  /** Whether to show the chapter list. Only ever offered when there is an agenda to show. */
   readonly chaptersOpen = signal(false);
 
-  /**
-   * The chapter containing the playhead.
-   *
-   * <p>Found from the end backwards: the first chapter whose start is at or before now is the one we
-   * are in, and scanning in reverse means the answer is the first match rather than the last. Cheap
-   * enough to recompute on every time update — an agenda is tens of rows, not thousands like cues.
-   */
   readonly activeChapter = computed(() => {
-    const at = this.currentTime();
+    const at = this.displayTime();
     const spans = this.chapterSpans();
     for (let i = spans.length - 1; i >= 0; i--) {
       if (at >= spans[i].startSeconds) return spans[i];
@@ -1276,7 +1623,6 @@ export class VideoPlayerComponent implements OnDestroy {
     return null;
   });
 
-  /** The chapter under the scrub cursor, so the seek preview can name where you would land. */
   readonly hoveredChapter = computed(() => {
     const at = this.hoverTime();
     if (at === null) return null;
@@ -1287,14 +1633,19 @@ export class VideoPlayerComponent implements OnDestroy {
     return null;
   });
 
-  /** Toggle captions and remember the choice — see captionsOn. */
   toggleCaptions(): void {
     const next = !this.captionsOn();
     this.captionsOn.set(next);
     this.prefs.save({ captions: next });
+    this.flashBezel(next ? 'CC On' : 'CC Off');
   }
 
-  /** Jump to a chapter. Closing the list is deliberate: the point of the click was to watch. */
+  toggleLoop(): void {
+    const next = !this.loopEnabled();
+    this.loopEnabled.set(next);
+    this.flashBezel(next ? 'Loop On' : 'Loop Off');
+  }
+
   jumpToChapter(startSeconds: number): void {
     this.seekTo(startSeconds);
     this.chaptersOpen.set(false);
@@ -1302,65 +1653,45 @@ export class VideoPlayerComponent implements OnDestroy {
     if (element.paused) void element.play().catch(() => undefined);
   }
 
-  /** Ticks of the 500 ms stats timer since the last write; see {@link rememberPosition}. */
   private sinceLastSave = 0;
-
-  /**
-   * The video currently loaded into the element — <b>not</b> {@code card()}.
-   *
-   * <p>When the library switches recordings, the effect's cleanup runs after the signal has already
-   * changed, so reading {@code card()} during teardown yields the video being switched *to*. Saving
-   * the outgoing playhead under that id would stamp one recording's position onto another.
-   */
   private activeVideoId: string | null = null;
-
   private hls: Hls | null = null;
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private seekTimer: ReturnType<typeof setTimeout> | null = null;
+  private flashTimer: ReturnType<typeof setTimeout> | null = null;
+  private bezelTimer: ReturnType<typeof setTimeout> | null = null;
+  private clickTimer: ReturnType<typeof setTimeout> | null = null;
+  private holdTimer: ReturnType<typeof setTimeout> | null = null;
+  private holdDidActivate = false;
+  private lastTapTime = 0;
+  private lastTapSide: 'left' | 'center' | 'right' = 'center';
   private rafHandle = 0;
   private scrubbing = false;
   private wasPlayingBeforeScrub = false;
+
   private readonly onFullscreenChange = () => {
     this.isFullscreen.set(document.fullscreenElement === this.shellRef().nativeElement);
     this.measureRotationFit();
   };
 
-  /** A rotated video is fitted to the box, so a resize changes how much it must shrink. */
   private readonly onWindowResize = () => {
     if (this.rotation() !== 0) this.measureRotationFit();
   };
 
   private eventsBound = false;
 
-  /**
-   * What actually justifies tearing down and reloading: a different recording, or the same one
-   * gaining a stream it did not have (a transcode finishing while it is on screen).
-   *
-   * <p>The effect below tracks this string rather than the `card` input, and that distinction is
-   * load-bearing. `card` is a record the parent replaces to update anything on it — a like count, a
-   * comment count — and a new object reference would re-run setup, which destroys the hls instance
-   * and restarts playback from zero. Liking a video mid-playback did exactly that. A computed only
-   * notifies when its *value* changes, so unrelated fields on the card are now inert.
-   */
   private readonly loadKey = computed(() => {
     const card = this.card();
     return `${card.video.id}|${card.streamUrl ?? ''}`;
   });
 
   constructor() {
-    // `card()` is the ONE tracked dependency: when the library switches videos this re-runs, the old
-    // hls instance is torn down, per-video state is reset, and the new stream loads into the same
-    // element. (viewChild signals resolve after the first render, which is also why setup is here.)
-    //
-    // The setup itself is `untracked` on purpose. It reads volume/speed to apply them to the new
-    // element, and without this the effect would depend on them too — so nudging the volume slider
-    // would re-run setup and restart the video from the beginning.
     effect((onCleanup) => {
       this.loadKey();
       untracked(() => {
         const card = this.card();
         const element = this.mediaRef().nativeElement;
-        // Listeners belong to the element, not the video — bind them exactly once.
         if (!this.eventsBound) {
           this.bindMediaEvents(element);
           this.eventsBound = true;
@@ -1375,10 +1706,6 @@ export class VideoPlayerComponent implements OnDestroy {
     window.addEventListener('resize', this.onWindowResize);
   }
 
-  /**
-   * Clear everything that described the previous video. Volume, mute and speed are deliberately
-   * kept — those are the viewer's preferences, not properties of the recording.
-   */
   private resetForNewVideo(card: VideoCard): void {
     this.playing.set(false);
     this.buffering.set(false);
@@ -1386,6 +1713,8 @@ export class VideoPlayerComponent implements OnDestroy {
     this.duration.set(card.video.durationSeconds ?? 0);
     this.fatalError.set(null);
     this.hoverTime.set(null);
+    this.scrubTime.set(null);
+    this.isScrubbing.set(false);
     this.bufferedRanges.set([]);
     this.levels.set([]);
     this.selectedLevel.set(-1);
@@ -1393,7 +1722,9 @@ export class VideoPlayerComponent implements OnDestroy {
     this.currentSegment.set(null);
     this.segmentsLoaded.set(0);
     this.bufferAhead.set(0);
-    this.openMenu.set(null);
+    this.settingsOpen.set(false);
+    this.settingsView.set('main');
+    this.contextMenu.set(null);
     this.controlsVisible.set(true);
     this.resumedFrom.set(null);
     this.resumeLocation.set(null);
@@ -1404,12 +1735,6 @@ export class VideoPlayerComponent implements OnDestroy {
     this.loadCaptions(card);
   }
 
-  /**
-   * Fetch and parse the transcript, if there is one.
-   *
-   * <p>Silent on failure: captions are an enhancement, and a recording plays perfectly without them.
-   * Surfacing an error here would put a warning on a video that is working.
-   */
   private loadCaptions(card: VideoCard): void {
     const url = card.transcriptUrl;
     if (!url) return;
@@ -1424,11 +1749,15 @@ export class VideoPlayerComponent implements OnDestroy {
     document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     window.removeEventListener('resize', this.onWindowResize);
     if (this.hideTimer) clearTimeout(this.hideTimer);
+    if (this.seekTimer) clearTimeout(this.seekTimer);
+    if (this.flashTimer) clearTimeout(this.flashTimer);
+    if (this.bezelTimer) clearTimeout(this.bezelTimer);
+    if (this.clickTimer) clearTimeout(this.clickTimer);
+    if (this.holdTimer) clearTimeout(this.holdTimer);
   }
 
-  // ---- setup ---------------------------------------------------------------
+  // ---- setup ----
 
-  /** Point the element at the stream. Safe to call again (retry, or a new card) — binds nothing. */
   private loadStream(element: HTMLVideoElement): void {
     const card = this.card();
     const source = card.streamUrl;
@@ -1440,14 +1769,12 @@ export class VideoPlayerComponent implements OnDestroy {
     element.muted = this.muted();
     element.playbackRate = this.speed();
 
-    // Resolved BEFORE anything is fetched. That ordering is the whole trick — see startHls.
     const requested = this.startAt();
     const resumeAt = requested !== null && requested > 0
       ? requested
       : this.progress.resumeAt(card.video.id, card.video.durationSeconds);
     if (resumeAt !== null) {
       this.currentTime.set(resumeAt);
-      // Only announce a jump the viewer did not choose.
       if (requested === null) this.resumedFrom.set(resumeAt);
       this.locateResumePoint(card, resumeAt);
     }
@@ -1455,10 +1782,6 @@ export class VideoPlayerComponent implements OnDestroy {
     if (card.adaptive && Hls.isSupported()) {
       this.startHls(element, source, resumeAt);
     } else {
-      // Safari plays HLS natively, and progressive files are a plain src with Range requests.
-      // Neither exposes a "start here" hook, so the seek has to happen once metadata exists.
-      // Native HLS then discards the first segment it fetched; there is no way around that
-      // without controlling the requests, which is exactly what hls.js gives us below.
       element.src = source;
       if (resumeAt !== null) {
         element.addEventListener(
@@ -1471,13 +1794,6 @@ export class VideoPlayerComponent implements OnDestroy {
     }
   }
 
-  /**
-   * Ask the server which segment the resume landed in, purely to show it.
-   *
-   * <p>Fire-and-forget on purpose: hls.js resolves the same seek locally from the playlist, so
-   * waiting on this round-trip would delay playback to display a label. A failure is silent — the
-   * video is already playing, and the absence of a caption is not worth an error.
-   */
   private locateResumePoint(card: VideoCard, seconds: number): void {
     if (!card.adaptive) return;
     this.videos.segmentAt(card.video.id, seconds).subscribe({
@@ -1486,41 +1802,18 @@ export class VideoPlayerComponent implements OnDestroy {
     });
   }
 
-  /**
-   * @param resumeAt second to begin at, or null for the beginning
-   */
   private startHls(element: HTMLVideoElement, source: string, resumeAt: number | null): void {
     const hls = new Hls({
-      // Every request hls.js makes — master playlist, rung playlist, segments, decryption key —
-      // goes out as POST, with the ticket in the body instead of the URL. The key is agreed by
-      // ECDH, so neither side transmits a secret. Anything unrecognised falls through to the stock
-      // loader and the GET routes. See createMediaLoader.
       loader: createMediaLoader(),
-      // Nothing loads until startLoad() below. This is what makes resuming cost one segment
-      // instead of two: left to itself hls.js begins fetching fragment 0 the moment the manifest
-      // parses, so setting currentTime afterwards throws that download away and then stalls while
-      // the real fragment arrives — which is the "buffering" a resume is supposed to avoid.
       autoStartLoad: false,
-      // Bounded look-ahead. This is the setting that keeps playback from turning into a download:
-      // never hold more than ~30 s / 60 MB of video, however long the recording is.
       maxBufferLength: 30,
       maxMaxBufferLength: 60,
       backBufferLength: 30,
       maxBufferSize: 60 * 1000 * 1000,
-      // Start conservatively and let the ABR controller climb once it has measured throughput —
-      // opening on the top rung is what causes the initial stall people read as "buffering".
-      // Disable testBandwidth so hls.js does not fetch the first/resumed segment twice (once
-      // as a throwaway bitrate probe on level 0, then again for playback).
+      // Disable testBandwidth so hls.js does not fetch the initial/resumed segment twice.
       startLevel: -1,
       testBandwidth: false,
-      // OFF. When on, hls.js refuses any rendition taller than the <video> element, so a player
-      // laid out ~360 px tall served 360p to everyone on every connection — the recording looked
-      // permanently softer in the app than the same file played locally, and no amount of work on
-      // the ladder could change it, because bandwidth was never what decided. These recordings top
-      // out at 480p, so the pixels this used to save were never many; letting ABR choose on
-      // throughput alone is the difference between viewers seeing the master and seeing half of it.
       capLevelToPlayerSize: false,
-      // Retry a flaky segment rather than killing the session; a single lost .ts is recoverable.
       fragLoadPolicy: {
         default: {
           maxTimeToFirstByteMs: 10_000,
@@ -1535,31 +1828,19 @@ export class VideoPlayerComponent implements OnDestroy {
     hls.on(Events.MANIFEST_PARSED, (_event, data) => {
       this.levels.set([...data.levels]);
       this.fatalError.set(null);
-      // Where loading actually begins, and the documented place to call it with autoStartLoad off:
-      // the master playlist is parsed, so hls.js knows the levels, and the FIRST fragment it asks
-      // for is the one covering `resumeAt`. -1 means "from the start".
       hls.startLoad(resumeAt ?? -1);
       if (this.autoplay()) void element.play().catch(() => undefined);
     });
 
     hls.on(Events.LEVEL_SWITCHED, (_event, data) => this.activeLevel.set(data.level));
-
-    // FRAG_CHANGED fires as the playhead enters each segment — the clearest evidence that
-    // playback is segment-by-segment rather than one long download.
     hls.on(Events.FRAG_CHANGED, (_event, data) => this.currentSegment.set(data.frag.sn as number));
     hls.on(Events.FRAG_BUFFERED, () => this.segmentsLoaded.update((n) => n + 1));
     hls.on(Events.ERROR, (_event, data) => this.onHlsError(data));
 
-    // Loads the master playlist only; fragments wait for startLoad() in MANIFEST_PARSED above.
     hls.loadSource(source);
     hls.attachMedia(element);
   }
 
-  /**
-   * hls.js reports both survivable and fatal errors. Network and media errors are recovered in
-   * place — a dropped segment or a decoder hiccup should not end the session; only a genuinely
-   * fatal error surfaces to the user.
-   */
   private onHlsError(data: ErrorData): void {
     if (!data.fatal) return;
     const hls = this.hls;
@@ -1593,19 +1874,15 @@ export class VideoPlayerComponent implements OnDestroy {
     element.addEventListener('pause', () => {
       this.playing.set(false);
       this.wakeControls();
-      this.rememberPosition(true);   // pausing is the likeliest moment to close the tab
+      this.rememberPosition(true);
     });
     element.addEventListener('ended', () => {
       this.playing.set(false);
       this.controlsVisible.set(true);
-      // Watched to the end: the next visit should start at the beginning, not two seconds before
-      // the credits. Also clears the "resumed from" caption.
       this.clearResumePoint();
       this.resumedFrom.set(null);
       this.resumeLocation.set(null);
 
-      // Tell the server it was finished, so it leaves "Continue watching". Forced past the throttle
-      // because this is the last report there will be for this recording.
       if (this.activeVideoId && this.features.enabled('VIDEO_WATCH_TRACKING')) {
         const total = element.duration;
         this.videos
@@ -1615,8 +1892,6 @@ export class VideoPlayerComponent implements OnDestroy {
       }
 
       if (this.loopEnabled()) {
-        // Loop wins over up-next: it is an explicit instruction to repeat this recording, and the
-        // queue would otherwise silently override it.
         this.seekTo(0);
         void element.play().catch(() => undefined);
         return;
@@ -1632,24 +1907,15 @@ export class VideoPlayerComponent implements OnDestroy {
       this.volume.set(element.volume);
       this.muted.set(element.muted);
     });
-    element.addEventListener('ratechange', () => this.speed.set(element.playbackRate));
+    element.addEventListener('ratechange', () => {
+      if (!this.holdSpeedActive()) this.speed.set(element.playbackRate);
+    });
     element.addEventListener('progress', () => this.refreshBuffered(element));
     element.addEventListener('error', () => {
-      // hls.js reports its own failures through Events.ERROR with far better detail, so only
-      // handle the native element error when it is actually driving playback.
       if (!this.hls) this.fatalError.set(this.decodeFailureReason());
     });
   }
 
-  /**
-   * Turn the native `MediaError` into something a viewer can act on.
-   *
-   * <p>"The browser could not decode this file" is true but useless — it gives no hint that the
-   * cause is usually a container the browser has no decoder for, served untouched because the
-   * server has no FFmpeg to convert it. The distinction that matters is SRC_NOT_SUPPORTED (wrong
-   * format — a server-side problem needing a re-process) versus DECODE (a corrupt or truncated
-   * file) versus NETWORK (the stream died mid-flight, usually an expired ticket).
-   */
   private decodeFailureReason(): string {
     const error = this.mediaRef().nativeElement.error;
     const progressive = !this.card().adaptive;
@@ -1674,12 +1940,6 @@ export class VideoPlayerComponent implements OnDestroy {
     }
   }
 
-  /**
-   * The scrubber is driven by rAF rather than `timeupdate`, which only fires ~4×/s and makes the
-   * knob visibly step. Nothing else runs per-frame: buffered ranges and the stats numbers move
-   * slowly, so they get a 500 ms timer instead — a signal write per frame is a change-detection
-   * pass per frame, and there is no reason to pay that for a bandwidth readout.
-   */
   private startClock(): void {
     const tick = () => {
       if (!this.scrubbing) this.currentTime.set(this.mediaRef().nativeElement.currentTime);
@@ -1698,14 +1958,6 @@ export class VideoPlayerComponent implements OnDestroy {
     }, 500);
   }
 
-  /**
-   * Persist the playhead so the next visit can resume.
-   *
-   * <p>Piggy-backs on the existing 500 ms stats timer but only writes every tenth tick — a
-   * `localStorage` write is synchronous and JSON-serialises the whole store, which is not something
-   * to do twice a second for the sake of five seconds' precision. `force` skips the throttle for
-   * the moments that might be the last one we get: a pause, or the component going away.
-   */
   private rememberPosition(force: boolean): void {
     if (!force && ++this.sinceLastSave < 10) return;
     this.sinceLastSave = 0;
@@ -1714,31 +1966,14 @@ export class VideoPlayerComponent implements OnDestroy {
     const seconds = element.currentTime;
     const total = element.duration;
     if (!Number.isFinite(seconds) || seconds <= 0) return;
-    if (element.ended) return;   // 'ended' clears the point; do not immediately re-save it
+    if (element.ended) return;
     if (!this.activeVideoId) return;
     this.progress.save(this.activeVideoId, seconds, Number.isFinite(total) ? total : 0);
     this.reportProgressToServer(this.activeVideoId, seconds, total);
   }
 
-  /**
-   * Mirror the playhead to the server, far less often than to `localStorage`.
-   *
-   * <p>Both are needed and neither replaces the other: local storage is instant and survives an
-   * offline tab, the server is what lets a shareholder start on a laptop and finish on a phone, and
-   * what makes the view count and the "Continue watching" row possible at all.
-   *
-   * <p>Every sixth write — so roughly every thirty seconds of playback rather than every five. This
-   * is a network round-trip per recording per viewer, and resume accuracy to the nearest half-minute
-   * is indistinguishable from perfect to the person watching.
-   *
-   * <p>Errors are swallowed on purpose. A dropped report costs a little resume precision; surfacing
-   * it would interrupt playback to report something the viewer cannot act on.
-   */
   private serverReportsSkipped = 0;
   private reportProgressToServer(videoId: string, seconds: number, total: number): void {
-    // Checked client-side as well as server-side. With the flag off the endpoint returns 403, and
-    // this fires on a timer — so without this the console and network panel would fill with a
-    // rejected request every thirty seconds for the whole length of every recording.
     if (!this.features.enabled('VIDEO_WATCH_TRACKING')) return;
     if (++this.serverReportsSkipped < 6) return;
     this.serverReportsSkipped = 0;
@@ -1747,7 +1982,6 @@ export class VideoPlayerComponent implements OnDestroy {
         .subscribe({ error: () => undefined });
   }
 
-  /** Discard the resume point and jump back to the beginning. */
   startOver(): void {
     this.clearResumePoint();
     this.resumedFrom.set(null);
@@ -1759,13 +1993,11 @@ export class VideoPlayerComponent implements OnDestroy {
     if (this.activeVideoId) this.progress.clear(this.activeVideoId);
   }
 
-  /** Dismiss the "resumed from…" caption without moving the playhead. */
   dismissResumeNotice(): void {
     this.resumedFrom.set(null);
     this.resumeLocation.set(null);
   }
 
-  /** Seconds of contiguous buffer in front of the playhead — how much stall headroom there is. */
   private bufferedAheadOf(element: HTMLVideoElement): number {
     const buffered = element.buffered;
     for (let i = 0; i < buffered.length; i++) {
@@ -1789,31 +2021,44 @@ export class VideoPlayerComponent implements OnDestroy {
   }
 
   private teardown(): void {
-    // Last chance to record where they got to: this runs when the card switches and on destroy.
-    // Guarded because teardown can also run before the view exists.
     try {
       this.rememberPosition(true);
     } catch {
-      // No element yet, or storage refused. Neither should block teardown.
+      // No element yet, or storage refused.
     }
     if (this.rafHandle) cancelAnimationFrame(this.rafHandle);
     this.rafHandle = 0;
     if (this.statsTimer) clearInterval(this.statsTimer);
     this.statsTimer = null;
+    this.cancelHoldSpeed();
     this.hls?.destroy();
     this.hls = null;
   }
 
-  // ---- controls ------------------------------------------------------------
+  // ---- controls & YouTube gestures ----
 
-  togglePlay(): void {
+  togglePlay(withFlash = true): void {
     const element = this.mediaRef().nativeElement;
-    if (element.paused) void element.play().catch(() => undefined);
-    else element.pause();
+    if (element.paused) {
+      void element.play().catch(() => undefined);
+      if (withFlash) this.triggerCenterFlash('play');
+    } else {
+      element.pause();
+      if (withFlash) this.triggerCenterFlash('pause');
+    }
   }
 
-  skip(seconds: number): void {
+  skip(seconds: number, showRipple = false): void {
     this.seekTo(this.mediaRef().nativeElement.currentTime + seconds);
+    if (showRipple && seconds !== 0) {
+      const side = seconds < 0 ? 'left' : 'right';
+      const step = Math.abs(Math.round(seconds));
+      const existing = this.seekFeedback();
+      const accumulated = existing && existing.side === side ? existing.seconds + step : step;
+      this.seekFeedback.set({ side, seconds: accumulated });
+      if (this.seekTimer) clearTimeout(this.seekTimer);
+      this.seekTimer = setTimeout(() => this.seekFeedback.set(null), 650);
+    }
   }
 
   /** Seeking is the point of segmentation: only the target segment is fetched. */
@@ -1837,27 +2082,42 @@ export class VideoPlayerComponent implements OnDestroy {
     const element = this.mediaRef().nativeElement;
     element.muted = !element.muted;
     this.prefs.save({ muted: element.muted });
+    this.flashBezel(element.muted ? 'Muted' : `${Math.round(element.volume * 100)}%`);
   }
 
   setSpeed(rate: number): void {
     this.mediaRef().nativeElement.playbackRate = rate;
+    this.speed.set(rate);
     this.prefs.save({ speed: rate });
-    this.openMenu.set(null);
+    this.settingsOpen.set(false);
+    this.settingsView.set('main');
   }
 
-  /**
-   * Pin a rung, or -1 to hand control back to the ABR controller. hls.js applies the change at the
-   * next segment boundary, so the switch is seamless rather than a re-buffer.
-   */
+  private stepSpeed(delta: number): void {
+    const idx = this.SPEEDS.indexOf(this.speed());
+    const current = idx >= 0 ? idx : this.SPEEDS.indexOf(1);
+    const nextIdx = Math.min(this.SPEEDS.length - 1, Math.max(0, current + delta));
+    const nextRate = this.SPEEDS[nextIdx];
+    this.setSpeed(nextRate);
+    this.flashBezel(nextRate === 1 ? 'Normal' : `${nextRate}×`);
+  }
+
   setLevel(levelIndex: number): void {
     this.selectedLevel.set(levelIndex);
     if (this.hls) this.hls.currentLevel = levelIndex;
-    this.openMenu.set(null);
+    this.settingsOpen.set(false);
+    this.settingsView.set('main');
   }
 
-  toggleMenu(which: 'speed' | 'quality'): void {
-    this.openMenu.update((open) => (open === which ? null : which));
+  toggleSettings(): void {
+    const next = !this.settingsOpen();
+    this.settingsOpen.set(next);
+    if (next) this.settingsView.set('main');
     this.wakeControls();
+  }
+
+  playNextRecording(): void {
+    this.host.playNext();
   }
 
   async toggleFullscreen(): Promise<void> {
@@ -1865,7 +2125,7 @@ export class VideoPlayerComponent implements OnDestroy {
       if (document.fullscreenElement) await document.exitFullscreen();
       else await this.shellRef().nativeElement.requestFullscreen();
     } catch {
-      /* The browser can refuse without a user gesture; nothing useful to report. */
+      /* The browser can refuse without a user gesture. */
     }
   }
 
@@ -1875,7 +2135,7 @@ export class VideoPlayerComponent implements OnDestroy {
       if (document.pictureInPictureElement) await document.exitPictureInPicture();
       else await element.requestPictureInPicture();
     } catch {
-      /* Unsupported or blocked — the button simply does nothing. */
+      /* Unsupported or blocked. */
     }
   }
 
@@ -1887,40 +2147,172 @@ export class VideoPlayerComponent implements OnDestroy {
     this.loadStream(this.mediaRef().nativeElement);
   }
 
-  // ---- scrubbing -----------------------------------------------------------
+  // ---- video surface pointer gestures (click play/pause, double-tap seek, hold 2x) ----
+
+  onVideoPointerDown(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    this.closeContextMenu();
+    if (this.settingsOpen()) {
+      this.settingsOpen.set(false);
+      return;
+    }
+
+    this.holdDidActivate = false;
+    if (this.holdTimer) clearTimeout(this.holdTimer);
+    if (this.playing()) {
+      this.holdTimer = setTimeout(() => {
+        this.holdTimer = null;
+        this.holdDidActivate = true;
+        this.holdSpeedActive.set(true);
+        this.mediaRef().nativeElement.playbackRate = 2;
+      }, 400);
+    }
+  }
+
+  onVideoPointerUp(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    const wasHolding = this.holdDidActivate;
+    this.cancelHoldSpeed();
+    if (wasHolding) return;
+
+    const now = Date.now();
+    const rect = this.shellRef().nativeElement.getBoundingClientRect();
+    const ratio = rect.width ? (event.clientX - rect.left) / rect.width : 0.5;
+    const side: 'left' | 'center' | 'right' =
+      ratio < 0.35 ? 'left' : ratio > 0.65 ? 'right' : 'center';
+
+    // Continue accumulating +10s/-10s on rapid 3rd, 4th... taps while the ripple is active.
+    if (side !== 'center' && this.seekFeedback()?.side === side) {
+      if (this.clickTimer) {
+        clearTimeout(this.clickTimer);
+        this.clickTimer = null;
+      }
+      this.lastTapTime = now;
+      this.skip(side === 'left' ? -10 : 10, true);
+      return;
+    }
+
+    if (now - this.lastTapTime < 260 && this.lastTapSide === side) {
+      if (this.clickTimer) {
+        clearTimeout(this.clickTimer);
+        this.clickTimer = null;
+      }
+      if (side === 'left') {
+        this.lastTapTime = now;
+        this.skip(-10, true);
+      } else if (side === 'right') {
+        this.lastTapTime = now;
+        this.skip(10, true);
+      } else {
+        this.lastTapTime = 0;
+        void this.toggleFullscreen();
+      }
+      return;
+    }
+
+    this.lastTapTime = now;
+    this.lastTapSide = side;
+    if (this.clickTimer) clearTimeout(this.clickTimer);
+    this.clickTimer = setTimeout(() => {
+      this.clickTimer = null;
+      this.togglePlay();
+    }, 230);
+  }
+
+  cancelHoldSpeed(): void {
+    if (this.holdTimer) {
+      clearTimeout(this.holdTimer);
+      this.holdTimer = null;
+    }
+    if (this.holdSpeedActive()) {
+      this.holdSpeedActive.set(false);
+      this.mediaRef().nativeElement.playbackRate = this.speed();
+    }
+    this.holdDidActivate = false;
+  }
+
+  onContextMenu(event: MouseEvent): void {
+    event.preventDefault();
+    const rect = this.shellRef().nativeElement.getBoundingClientRect();
+    const x = Math.min(Math.max(8, event.clientX - rect.left), Math.max(8, rect.width - 225));
+    const y = Math.min(Math.max(8, event.clientY - rect.top), Math.max(8, rect.height - 210));
+    this.contextMenu.set({ x, y });
+  }
+
+  closeContextMenu(): void {
+    if (this.contextMenu()) this.contextMenu.set(null);
+  }
+
+  copyShareUrl(atCurrentTime: boolean): void {
+    this.closeContextMenu();
+    const id = this.card().video.id;
+    const origin = typeof location !== 'undefined' ? location.origin : '';
+    const t = atCurrentTime ? Math.floor(this.currentTime()) : 0;
+    const url = t > 0 ? `${origin}/recordings?v=${id}&t=${t}` : `${origin}/recordings?v=${id}`;
+    void navigator.clipboard?.writeText(url).catch(() => undefined);
+    this.flashBezel(atCurrentTime ? `Copied link at ${timecode(t)}` : 'Copied video link');
+  }
+
+  private triggerCenterFlash(kind: 'play' | 'pause'): void {
+    this.centerFlash.set(null);
+    queueMicrotask(() => this.centerFlash.set(kind));
+    if (this.flashTimer) clearTimeout(this.flashTimer);
+    this.flashTimer = setTimeout(() => this.centerFlash.set(null), 460);
+  }
+
+  private flashBezel(text: string): void {
+    this.bezelToast.set(text);
+    if (this.bezelTimer) clearTimeout(this.bezelTimer);
+    this.bezelTimer = setTimeout(() => this.bezelToast.set(null), 900);
+  }
+
+  // ---- deferred scrubbing (no segment requests on pointermove!) ----
 
   startScrub(event: PointerEvent): void {
     const track = this.scrubRef().nativeElement;
-    track.setPointerCapture(event.pointerId);
+    track.setPointerCapture?.(event.pointerId);
     this.scrubbing = true;
+    this.isScrubbing.set(true);
     this.wasPlayingBeforeScrub = this.playing();
-    // Pause while dragging so the preview time doesn't fight the advancing playhead.
     if (this.wasPlayingBeforeScrub) this.mediaRef().nativeElement.pause();
-    this.applyScrub(event);
 
-    const move = (e: PointerEvent) => this.applyScrub(e);
-    const end = (e: PointerEvent) => {
-      this.applyScrub(e);
+    const initial = this.timeAt(event);
+    this.hoverTime.set(initial);
+    this.scrubTime.set(initial);
+
+    const move = (e: PointerEvent) => {
+      const at = this.timeAt(e);
+      this.hoverTime.set(at);
+      this.scrubTime.set(at);
+    };
+    const cleanup = (e: PointerEvent, commit: boolean) => {
+      const finalAt = this.timeAt(e);
       this.scrubbing = false;
-      track.releasePointerCapture(e.pointerId);
+      this.isScrubbing.set(false);
+      this.scrubTime.set(null);
+      if (commit) {
+        this.seekTo(finalAt);
+      }
+      track.releasePointerCapture?.(e.pointerId);
       track.removeEventListener('pointermove', move);
-      track.removeEventListener('pointerup', end);
-      track.removeEventListener('pointercancel', end);
+      track.removeEventListener('pointerup', onUp);
+      track.removeEventListener('pointercancel', onCancel);
       if (this.wasPlayingBeforeScrub) void this.mediaRef().nativeElement.play().catch(() => undefined);
     };
+    const onUp = (e: PointerEvent) => cleanup(e, true);
+    const onCancel = (e: PointerEvent) => cleanup(e, false);
+
     track.addEventListener('pointermove', move);
-    track.addEventListener('pointerup', end);
-    track.addEventListener('pointercancel', end);
+    track.addEventListener('pointerup', onUp);
+    track.addEventListener('pointercancel', onCancel);
   }
 
   onScrubHover(event: PointerEvent): void {
     this.hoverTime.set(this.timeAt(event));
   }
 
-  private applyScrub(event: PointerEvent): void {
-    const at = this.timeAt(event);
-    this.hoverTime.set(at);
-    this.seekTo(at);
+  onScrubLeave(): void {
+    if (!this.scrubbing) this.hoverTime.set(null);
   }
 
   private timeAt(event: PointerEvent): number {
@@ -1929,7 +2321,7 @@ export class VideoPlayerComponent implements OnDestroy {
     return Math.min(1, Math.max(0, ratio)) * (this.duration() || 0);
   }
 
-  // ---- auto-hide + keyboard ------------------------------------------------
+  // ---- auto-hide + YouTube keyboard shortcuts ----
 
   wakeControls(): void {
     this.controlsVisible.set(true);
@@ -1937,20 +2329,23 @@ export class VideoPlayerComponent implements OnDestroy {
   }
 
   onMouseLeave(): void {
-    this.hoverTime.set(null);
-    if (this.playing()) this.controlsVisible.set(false);
+    if (!this.scrubbing) this.hoverTime.set(null);
+    if (this.playing() && !this.settingsOpen()) this.controlsVisible.set(false);
   }
 
   private scheduleHide(): void {
     if (this.hideTimer) clearTimeout(this.hideTimer);
     this.hideTimer = setTimeout(() => {
-      // Never hide the bar while a menu is open or playback is parked.
-      if (this.playing() && !this.openMenu()) this.controlsVisible.set(false);
+      if (this.playing() && !this.settingsOpen() && !this.scrubbing) {
+        this.controlsVisible.set(false);
+      }
     }, 2600);
   }
 
-  /** Standard player shortcuts, active whenever the player has focus. */
   onKeydown(event: KeyboardEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+
     const element = this.mediaRef().nativeElement;
     let handled = true;
 
@@ -1961,35 +2356,47 @@ export class VideoPlayerComponent implements OnDestroy {
         this.togglePlay();
         break;
       case 'ArrowRight':
-        this.skip(5);
+        this.skip(5, true);
         break;
       case 'ArrowLeft':
-        this.skip(-5);
+        this.skip(-5, true);
         break;
       case 'l':
       case 'L':
-        this.skip(10);
+        this.skip(10, true);
         break;
       case 'j':
       case 'J':
-        this.skip(-10);
+        this.skip(-10, true);
         break;
-      case 'ArrowUp':
-        element.volume = Math.min(1, element.volume + 0.1);
+      case 'ArrowUp': {
+        const nextVol = Math.min(1, +(element.volume + 0.05).toFixed(2));
+        element.volume = nextVol;
         element.muted = false;
+        this.prefs.save({ volume: nextVol, muted: false });
+        this.flashBezel(`${Math.round(nextVol * 100)}%`);
         break;
-      case 'ArrowDown':
-        element.volume = Math.max(0, element.volume - 0.1);
+      }
+      case 'ArrowDown': {
+        const nextVol = Math.max(0, +(element.volume - 0.05).toFixed(2));
+        element.volume = nextVol;
+        this.prefs.save({ volume: nextVol, muted: element.muted });
+        this.flashBezel(`${Math.round(nextVol * 100)}%`);
         break;
+      }
       case 'm':
       case 'M':
         this.toggleMute();
+        break;
+      case 'c':
+      case 'C':
+        if (this.cues().length) this.toggleCaptions();
+        else handled = false;
         break;
       case 'f':
       case 'F':
         void this.toggleFullscreen();
         break;
-      // 't' for theater, the same key YouTube uses.
       case 't':
       case 'T':
         this.toggleTheater();
@@ -2000,22 +2407,43 @@ export class VideoPlayerComponent implements OnDestroy {
         break;
       case 'p':
       case 'P':
+      case 'i':
+      case 'I':
         void this.togglePip();
         break;
+      case 'N':
+        if (event.shiftKey && this.host.upNext()) this.playNextRecording();
+        else handled = false;
+        break;
+      case '>':
+        this.stepSpeed(1);
+        break;
+      case '<':
+        this.stepSpeed(-1);
+        break;
       case ',':
-        // Frame step: 1/frameRate back, using the probed rate when we have it.
         this.skip(-1 / (this.card().video.frameRate || 25));
         break;
       case '.':
         this.skip(1 / (this.card().video.frameRate || 25));
         break;
+      case 'Home':
+        this.seekTo(0);
+        break;
+      case 'End':
+        this.seekTo(this.duration() || 0);
+        break;
       case 'Escape':
-        this.openMenu.set(null);
+        this.settingsOpen.set(false);
+        this.closeContextMenu();
+        this.chaptersOpen.set(false);
         handled = false;
         break;
       default:
         if (/^[0-9]$/.test(event.key)) {
-          this.seekTo(((this.duration() || 0) * Number(event.key)) / 10);
+          const pct = Number(event.key) * 10;
+          this.seekTo(((this.duration() || 0) * pct) / 100);
+          this.flashBezel(`${pct}%`);
         } else {
           handled = false;
         }
