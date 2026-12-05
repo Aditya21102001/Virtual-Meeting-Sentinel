@@ -42,6 +42,58 @@ import { environment } from '../../environments/environment';
 /** Logged once per session, not per segment — a failing transport must not flood the console. */
 let warnedAboutFallback = false;
 
+/**
+ * Bounded in-memory LRU cache for POST media responses (segments, playlists, keys).
+ *
+ * <p>Unlike GET requests (which the browser caches via {@code Cache-Control: immutable}), HTTP POST
+ * responses are never cached by the browser. Without this cache, seeking backward, clicking
+ * "Start over", looping, or switching quality levels re-downloads the exact same ~700 kB segments
+ * over the network every time.
+ *
+ * <p>Returns a fresh {@code ArrayBuffer.slice(0)} on cache hits because hls.js transfers buffers
+ * to its transmuxer WebWorker, which detaches the original buffer.
+ */
+const MAX_MEDIA_CACHE_BYTES = 48 * 1024 * 1024;
+const mediaCache = new Map<string, ArrayBuffer>();
+let mediaCacheBytes = 0;
+
+function mediaCacheKey(target: MediaTarget): string {
+  return `${target.id}|${target.kind}|${target.rendition}|${target.filename}|${target.ticket}`;
+}
+
+function getCachedMedia(key: string): ArrayBuffer | null {
+  const hit = mediaCache.get(key);
+  if (!hit) return null;
+  // Refresh LRU order
+  mediaCache.delete(key);
+  mediaCache.set(key, hit);
+  return hit.slice(0);
+}
+
+function putCachedMedia(key: string, buffer: ArrayBuffer): void {
+  if (buffer.byteLength === 0 || buffer.byteLength > MAX_MEDIA_CACHE_BYTES) return;
+  const existing = mediaCache.get(key);
+  if (existing) {
+    mediaCacheBytes -= existing.byteLength;
+    mediaCache.delete(key);
+  }
+  while (mediaCacheBytes + buffer.byteLength > MAX_MEDIA_CACHE_BYTES && mediaCache.size > 0) {
+    const oldestKey = mediaCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = mediaCache.get(oldestKey);
+    if (oldest) mediaCacheBytes -= oldest.byteLength;
+    mediaCache.delete(oldestKey);
+  }
+  mediaCache.set(key, buffer.slice(0));
+  mediaCacheBytes += buffer.byteLength;
+}
+
+/** Visible for tests so cache state stays isolated between specs. */
+export function clearMediaCache(): void {
+  mediaCache.clear();
+  mediaCacheBytes = 0;
+}
+
 export function createMediaLoader(): typeof Hls.DefaultConfig.loader {
   const DefaultLoader = Hls.DefaultConfig.loader;
 
@@ -81,7 +133,29 @@ export function createMediaLoader(): typeof Hls.DefaultConfig.loader {
       context.stats = stats;
       this.stats = stats;
 
-      void this.postLoad(parsed, context, config, callbacks, stats, this.controller);
+      // Fast path: serve already-downloaded segments/playlists/keys from the in-memory LRU cache
+      // so seeking back, restarting, or looping never triggers duplicate POST network requests.
+      const cacheKey = mediaCacheKey(parsed);
+      const cached = getCachedMedia(cacheKey);
+      if (cached) {
+        queueMicrotask(() => {
+          if (this.aborted) return;
+          const data = context.responseType === 'text'
+            ? new TextDecoder().decode(cached)
+            : cached;
+          const now = performance.now();
+          stats.loading.first = Math.max(now, stats.loading.start);
+          stats.loading.end = stats.loading.first;
+          stats.loaded = stats.total = cached.byteLength;
+          const responseObj = { url: context.url, data, code: 200 };
+          this.clearHandles();
+          callbacks.onProgress?.(stats, context, data, null);
+          callbacks.onSuccess(responseObj, stats, context, null);
+        });
+        return;
+      }
+
+      void this.postLoad(parsed, cacheKey, context, config, callbacks, stats, this.controller);
     }
 
     override abort(): void {
@@ -130,6 +204,7 @@ export function createMediaLoader(): typeof Hls.DefaultConfig.loader {
 
     private async postLoad(
       parsed: MediaTarget,
+      cacheKey: string,
       context: any,
       config: any,
       callbacks: any,
@@ -176,6 +251,8 @@ export function createMediaLoader(): typeof Hls.DefaultConfig.loader {
           );
           if (this.isCancelled(controller)) return;
         }
+
+        putCachedMedia(cacheKey, body);
 
         // hls.js asks for text for playlists and an ArrayBuffer for everything else. Honouring
         // responseType matters: handing a manifest back as bytes makes the parser fail with an

@@ -1806,9 +1806,9 @@ export class VideoPlayerComponent implements OnDestroy {
     const hls = new Hls({
       loader: createMediaLoader(),
       autoStartLoad: false,
-      maxBufferLength: 30,
-      maxMaxBufferLength: 60,
-      backBufferLength: 30,
+      maxBufferLength: 18,
+      maxMaxBufferLength: 36,
+      backBufferLength: 60,
       maxBufferSize: 60 * 1000 * 1000,
       // Disable testBandwidth so hls.js does not fetch the initial/resumed segment twice.
       startLevel: -1,

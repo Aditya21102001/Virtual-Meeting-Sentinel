@@ -1,10 +1,15 @@
 import '@angular/compiler';
 import Hls from 'hls.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createMediaLoader, label, parseMediaUrl } from './sealed-key-loader';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearMediaCache, createMediaLoader, label, parseMediaUrl } from './sealed-key-loader';
 
 describe('sealed-key-loader', () => {
+  beforeEach(() => {
+    clearMediaCache();
+  });
+
   afterEach(() => {
+    clearMediaCache();
     vi.restoreAllMocks();
   });
 
@@ -99,5 +104,37 @@ describe('sealed-key-loader', () => {
     expect(stats.loading.first).toBeGreaterThanOrEqual(stats.loading.start);
     expect(stats.loading.end).toBeGreaterThanOrEqual(stats.loading.first);
     expect(onProgress).toHaveBeenCalledTimes(1);
+  });
+
+  it('serves repeated segment requests from in-memory LRU cache without duplicate network calls', async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(new Response(new Uint8Array([10, 20, 30, 40]), { status: 200 })),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const LoaderClass = createMediaLoader();
+    const url = 'http://localhost:8080/api/videos/v1/r/360p/seg_00003.ts?t=tok';
+
+    const firstDone = vi.fn();
+    new LoaderClass(Hls.DefaultConfig).load(
+      { url, responseType: 'arraybuffer' } as never,
+      {} as never,
+      { onSuccess: firstDone, onError: vi.fn(), onTimeout: vi.fn() },
+    );
+    await vi.waitFor(() => expect(firstDone).toHaveBeenCalledTimes(1));
+
+    const secondDone = vi.fn();
+    new LoaderClass(Hls.DefaultConfig).load(
+      { url, responseType: 'arraybuffer' } as never,
+      {} as never,
+      { onSuccess: secondDone, onError: vi.fn(), onTimeout: vi.fn() },
+    );
+    await vi.waitFor(() => expect(secondDone).toHaveBeenCalledTimes(1));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const firstBuf = firstDone.mock.calls[0][0].data as ArrayBuffer;
+    const secondBuf = secondDone.mock.calls[0][0].data as ArrayBuffer;
+    expect(firstBuf).not.toBe(secondBuf); // isolated slice so WebWorker transfers cannot detach cache
+    expect(new Uint8Array(secondBuf)).toEqual(new Uint8Array([10, 20, 30, 40]));
   });
 });
